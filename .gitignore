@@ -17,9 +17,7 @@ env/
 *.swo
 
 # Experiment result outputs
-results/*/*.png
-results/*/*.jpg
-results/*/*.jpeg
+results/
 
 # Large binary files
 *.pth
