@@ -749,7 +749,8 @@ def main() -> None:
             ap.error(f"파일이 없습니다: {path}")
 
     prepare_out(a.out, a.overwrite)
-    hd = load_hdmap(a.hdmap_dump, a.out.parent / "hdmap_cache_v2.pkl")
+    # 캐시 이름에 덤프 크기를 넣는다: 다른 HD맵 덤프(예: 국도)를 주면 캐시가 따로 생긴다.
+    hd = load_hdmap(a.hdmap_dump, a.out.parent / f"hdmap_cache_v2_{a.hdmap_dump.stat().st_size}.pkl")
 
     jobs, seen = [], set()
     for dump in a.db_dump:
