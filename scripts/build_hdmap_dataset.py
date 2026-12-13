@@ -7,6 +7,7 @@
         --db-dump mapeye-db-busan-20261208_1744.tgz \\
         --hdmap-dump HDMAP_INFO.sql.gz \\
         --out data/hdmap_proj_v2
+    python scripts/build_hdmap_dataset.py --import-cvat annotations.xml --out data/hdmap_proj_v2
 
 설계: docs/superpowers/specs/2026-12-14-hdmap-projection-dataset-design.md
 투영 식은 mapeye 의 CameraProjectionUtils / Pinhole 과 같다.
@@ -26,11 +27,13 @@ import struct
 import sys
 import tarfile
 import tempfile
+import zipfile
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
+import hdmap_cvat
 import numpy as np
 
 IGNORE = 255
@@ -245,6 +248,18 @@ def draw_polygon(mask, cam, xyz, value, max_range, near=1.0):
     if not np.isfinite(px).all() or (np.abs(px) > 1e5).any():
         return
     cv2.fillPoly(mask, [np.round(px).astype(np.int32)], int(value))
+
+
+def screen_runs(cam, xyz, w, h, max_range, near=1.0):
+    """선을 (w,h) 화면 좌표로 투영해, 카메라 앞 near 이상·max_range 안·유한한 점이 이어진 구간 목록을 낸다."""
+    pts = densify(xyz)
+    pc = cam.to_cam(pts)
+    px = cam.to_px(pc, w, h)
+    with np.errstate(invalid="ignore"):
+        ok = ((-pc[:, 2] >= near) & (np.hypot(pts[:, 0] - cam.x, pts[:, 1] - cam.y) <= max_range)
+              & (np.abs(px) < 1e5).all(axis=1))
+    d = np.diff(np.r_[0, ok.astype(np.int8), 0])
+    return [px[s:e] for s, e in zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1)) if e - s >= 2]
 
 
 def far_ignore(mask, cam, ground_z, max_range):
@@ -592,8 +607,10 @@ def merge_diverge_links(links, merge_nodes):
     return result
 
 
-def render(cam, hd, w, h, max_range):
+def render(cam, hd, w, h, max_range, lines_out=None):
     """카메라 주변 HD맵을 (h,w) semantic 마스크와 zone 비트마스크로 그린다.
+
+    lines_out 에 리스트를 주면 lane_marking/stop_line 의 화면 좌표 구간을 (클래스 id, (n,2)) 로 덧붙인다 (CVAT polyline 용).
 
     반환: (semantic 마스크, zone 비트마스크, max_range 안의 링크 점 (n,3), 선택된 피처 수)
     """
@@ -630,6 +647,8 @@ def render(cam, hd, w, h, max_range):
             if B2_KIND_CLASS.get(ft["kind"]) == cls:
                 for part in ft["parts"]:
                     draw_strip(mask, cam, part, B2_WIDTH_M[cls] / 2, cls, max_range)
+                    if lines_out is not None:
+                        lines_out.extend((cls, uv) for uv in screen_runs(cam, part, w, h, max_range))
 
     link_pts = np.concatenate([densify(p) for ft in links for p in ft["parts"]]) if links else np.zeros((0, 3))
     link_pts = link_pts[np.hypot(link_pts[:, 0] - cam.x, link_pts[:, 1] - cam.y) <= max_range]
@@ -673,8 +692,11 @@ def road_iou(mask, pred_path):
     return float((gt & pred).sum() / union) if union else float("nan")
 
 
-def build_one(p, meta_xy, hd, a):
-    """preset 한 행을 처리한다. 반환: (manifest 행, 프레임 원본 바이트, 영상, semantic 마스크, zone 마스크)."""
+def build_one(p, meta_xy, hd, a, lines_out=None):
+    """preset 한 행을 처리한다. 반환: (manifest 행, 프레임 원본 바이트, 영상, semantic 마스크, zone 마스크).
+
+    lines_out: render 에 넘긴다 (CVAT polyline 용 선의 화면 좌표).
+    """
     stem = re.sub(r"[^A-Za-z0-9._()-]", "_", f"{p['cctvId']}__{p['presetId'] or p['id']}")
     rec = dict.fromkeys(MANIFEST_COLS, "")
     rec.update(cctvId=p["cctvId"], presetId=p["presetId"], stem=stem, split=split_of(p["cctvId"]), ok=0)
@@ -708,7 +730,7 @@ def build_one(p, meta_xy, hd, a):
         roll=p["cameraRotationRoll"] or 0, x=p["calibX"], y=p["calibY"], z=p["calibZ"],
         w=p["imageWidth"] or w, h=p["imageHeight"] or h,
     )
-    mask, zones, link_pts, n_feats = render(cam, hd, w, h, a.max_range)
+    mask, zones, link_pts, n_feats = render(cam, hd, w, h, a.max_range, lines_out)
     rec["n_feats"] = n_feats
     rec["road_frac"] = round(float(np.isin(mask, ROAD_CLASSES).mean()), 4)
     rec["lane_px"] = int((mask == LANE_MARKING).sum())
@@ -771,7 +793,7 @@ def overlay(img, mask, zones=None):
     return out
 
 
-OUT_ITEMS = ("train", "val", "test", "overlays", "manifest.csv", "classes.json")
+OUT_ITEMS = ("train", "val", "test", "overlays", "manifest.csv", "classes.json", "cvat")
 
 
 def prepare_out(out, overwrite):
@@ -893,6 +915,14 @@ def selfcheck() -> None:
     assert mask[470, 360] == LANE_MARKING and mask[470, 330] == ROAD_UNKNOWN  # 화면 아래 중앙 = 차선, 그 옆 = 도로
     assert mask[at(996.4, 2060)] == LANE_MARKING  # B2 501(중앙선) → lane_marking
     assert zones.dtype == np.uint8 and zones.max() <= 15 and (zones & DETECTION_AREA)[470, 360]
+    # lines_out: lane_marking/stop_line 의 화면 좌표 연속 구간 (CVAT polyline 원천)
+    lines = []
+    assert (render(cam, hd, 720, 480, 100, lines_out=lines)[0] == mask).all()
+    assert {c for c, _ in lines} == {LANE_MARKING, STOP_LINE}
+    assert sum(c == LANE_MARKING for c, _ in lines) == 2  # 503, 501 (505 는 클래스 없음)
+    assert all(len(uv) >= 2 and np.isfinite(uv).all() for _, uv in lines)
+    stop = next(uv for c, uv in lines if c == STOP_LINE)
+    assert np.allclose(stop[0], at(996.4, 2030)[::-1], atol=1) and np.allclose(stop[-1], at(1003.6, 2030)[::-1], atol=1)
 
     # 7) split 은 cctvId 만으로 정해진다
     assert split_of("C-0010-0539E") == split_of("C-0010-0539E")
@@ -1033,6 +1063,7 @@ def selfcheck() -> None:
     assert (by_id["LA"]["lane_no"], by_id["LA"]["link_type"]) == (2, "6")
     assert (by_id["LB"]["lane_no"], by_id["LB"]["link_type"]) == (None, "1")
 
+    hdmap_cvat.selfcheck(classes_info(), overlay)
     print("selfcheck OK")
 
 
@@ -1042,6 +1073,8 @@ def main() -> None:
     ap.add_argument("--db-dump", nargs="+", type=Path, help="본부별 mapeye-db-*.tgz (여러 개 가능)")
     ap.add_argument("--hdmap-dump", type=Path, help="HDMAP_INFO.sql.gz")
     ap.add_argument("--out", type=Path, help="출력 폴더 (예: data/hdmap_proj_v2)")
+    ap.add_argument("--import-cvat", type=Path,
+                    help="검수한 CVAT annotations.xml 또는 export zip. --out 데이터셋의 해당 이미지 masks/zones/overlays 를 다시 쓴다")
     ap.add_argument("--limit", type=int, default=0, help="캘리브된 preset 중 앞의 N개만 처리 (파일럿용)")
     ap.add_argument("--overwrite", action="store_true", help="출력 폴더의 이전 산출물을 지우고 다시 만든다")
     ap.add_argument("--road-pred-dir", type=Path, help="<stem>.png road 예측 마스크 폴더 (있으면 IoU 필터 적용)")
@@ -1054,6 +1087,11 @@ def main() -> None:
     if a.selfcheck:
         selfcheck()
         return
+    if a.import_cvat:
+        if not a.out or not a.import_cvat.exists():
+            ap.error("--import-cvat 에는 있는 파일과 --out <데이터셋 폴더> 가 필요합니다")
+        hdmap_cvat.import_cvat(a.import_cvat, a.out, classes_info(), overlay)
+        return
     if not (a.db_dump and a.hdmap_dump and a.out):
         ap.error("--db-dump, --hdmap-dump, --out 이 모두 필요합니다")
     for path in (*a.db_dump, a.hdmap_dump):
@@ -1063,7 +1101,11 @@ def main() -> None:
     prepare_out(a.out, a.overwrite)
     # 캐시 이름에 덤프 크기를 넣는다: 다른 HD맵 덤프(예: 국도)를 주면 캐시가 따로 생긴다.
     hd = load_hdmap(a.hdmap_dump, a.out.parent / f"hdmap_cache_v3_{a.hdmap_dump.stat().st_size}.pkl")
-    (a.out / "classes.json").write_text(json.dumps(classes_info(), ensure_ascii=False, indent=2), encoding="utf-8")
+    info = classes_info()
+    (a.out / "classes.json").write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_bytes(a.out / "cvat" / "labels.json",
+                json.dumps(hdmap_cvat.labels_spec(info), ensure_ascii=False, indent=2).encode())
+    cvat = {}  # region → (images.zip, [(name, w, h, shapes)])
 
     jobs, seen = [], set()
     for dump in a.db_dump:
@@ -1083,7 +1125,8 @@ def main() -> None:
         writer = csv.DictWriter(f, fieldnames=MANIFEST_COLS)
         writer.writeheader()
         for i, (region, meta_xy, p) in enumerate(jobs, 1):
-            rec, raw, img, mask, zones = build_one(p, meta_xy, hd, a)
+            lines = []
+            rec, raw, img, mask, zones = build_one(p, meta_xy, hd, a, lines)
             rec["region"] = region
             writer.writerow(rec)
             reasons[rec["reason"] or "ok"] += 1
@@ -1097,9 +1140,20 @@ def main() -> None:
                 write_bytes(split / "images" / f"{rec['stem']}.jpg", frame)
                 write_bytes(split / "masks" / f"{rec['stem']}.png", cv2.imencode(".png", mask)[1].tobytes())
                 write_bytes(split / "zones" / f"{rec['stem']}.png", cv2.imencode(".png", zones)[1].tobytes())
+                if region not in cvat:
+                    (a.out / "cvat" / region).mkdir(parents=True, exist_ok=True)
+                    cvat[region] = (zipfile.ZipFile(a.out / "cvat" / region / "images.zip", "w"), [])
+                name = f"{rec['stem']}.jpg"
+                cvat[region][0].writestr(name, frame)  # jpg 는 이미 압축돼 있어 ZIP_STORED
+                cvat[region][1].append((name, mask.shape[1], mask.shape[0],
+                                        hdmap_cvat.mask_shapes(mask, zones, lines, info)))
             if i % 50 == 0:
                 print(f"  {i}/{len(jobs)}")
 
+    for region, (zf, items) in cvat.items():
+        zf.close()
+        hdmap_cvat.write_xml(a.out / "cvat" / region / "annotations.xml", items)
+        print(f"CVAT {region}: {len(items)}장, 도형 {sum(len(it[3]) for it in items):,}개")
     print(f"처리 {len(jobs)}건, 통과 {reasons['ok']}건 → {a.out}")
     for reason, count in reasons.most_common():
         print(f"  {reason}: {count}")
