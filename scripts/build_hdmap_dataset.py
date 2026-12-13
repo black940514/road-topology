@@ -738,9 +738,9 @@ def render(cam, hd, w, h, max_range, lines_out=None):
     if len(link_pts):
         far_ignore(mask, cam, float(np.median(link_pts[:, 2])), max_range)
     for cls, uv, keep in drawn:  # far_ignore 뒤라야 IGNORE 구간을 뺄 수 있다
-        # 자기 클래스, 또는 위에 그린 선(정지선)이 덮은 자리까지 잇는다: 가져올 때도 위 선이 덮는다
-        cover = line_order[line_order.index(cls):]
-        lines_out.extend((cls, run) for run in drawn_runs(uv, keep, mask, cover))
+        # 자기 클래스로 칠한 구간만 낸다: 차선은 정지선이 덮은 자리에서 끊긴다
+        # (가져올 때 정지선 폭이 원본보다 좁아도 차선이 그 자리에 드러나지 않게)
+        lines_out.extend((cls, run) for run in drawn_runs(uv, keep, mask, (cls,)))
 
     zones = np.zeros((h, w), np.uint8)
 
@@ -1007,7 +1007,8 @@ def selfcheck() -> None:
     lines = []
     assert (render(cam, hd, 720, 480, 100, lines_out=lines)[0] == mask).all()
     assert {c for c, _ in lines} == {LANE_MARKING, STOP_LINE}
-    assert sum(c == LANE_MARKING for c, _ in lines) == 2  # 503, 501 (505 는 클래스 없음)
+    # 규칙 변경: 2 → 4. 503, 501 (505 는 클래스 없음) 둘 다 정지선(y=2030)과 만나 그 앞뒤로 나뉜다
+    assert sum(c == LANE_MARKING for c, _ in lines) == 4
     assert all(len(uv) >= 2 and np.isfinite(uv).all() for _, uv in lines)
     stop = next(uv for c, uv in lines if c == STOP_LINE)
     assert np.allclose(stop[0], at(996.4, 2030)[::-1], atol=1) and np.allclose(stop[-1], at(1003.6, 2030)[::-1], atol=1)
@@ -1265,7 +1266,31 @@ def selfcheck() -> None:
     stop = bm.copy()
     stop[40:60, 60:70] = STOP_LINE  # 다른 클래스가 덮은 자리에서도 끊긴다
     assert len(xml_lines(stop)) == 2
-    assert len(drawn_runs(seg, np.array([True]), stop, (LANE_MARKING, STOP_LINE))) == 1  # 위에 그린 정지선은 잇는다
+    # 규칙 변경: 예전엔 위에 그린 정지선 자리까지 이어 1개였다. 이제 render 도 자기 클래스만 보므로
+    # 정지선 클래스만으로 자르면 정지선이 덮은 짧은 구간 하나만 남는다
+    assert len(drawn_runs(seg, np.array([True]), stop, (STOP_LINE,))) == 1
+
+    # 19b) 실제 render 경로: 차선(b1, x=1000)이 정지선(b4, y=2030)과 교차하는 장면.
+    #      polyline 은 자기 클래스로 칠한 구간만 낸다 → 차선은 정지선 앞뒤로 나뉘고 정지선은 그대로
+    cl = []
+    cmask, czones, _, _ = render(cam, mkhd(feats[:7]), 720, 480, 300, lines_out=cl)
+    with tempfile.TemporaryDirectory() as tmp:
+        xml = Path(tmp) / "c.xml"
+        hdmap_cvat.write_xml(xml, [("c.jpg", 720, 480, hdmap_cvat.mask_shapes(cmask, czones, cl, info))])
+        shapes = hdmap_cvat.read_xml(xml)[0][3]
+    by = defaultdict(list)
+    for label, kind, p, _ in shapes:
+        if kind == "polyline":
+            by[label].append(np.round(p).astype(int))
+    sv, su = at(1000, 2030)
+    assert cmask[sv, su] == STOP_LINE  # 교차점은 정지선이 덮는다
+    for p in by["lane_marking"]:  # (a) 실제 내보내기 조건(자기 클래스, ignore 아님)과 같은 조건
+        assert (cmask[p[:, 1], p[:, 0]] == LANE_MARKING).all(), p
+    b1 = [p for p in by["lane_marking"] if (np.abs(p[:, 0] - su) < 15).all()]
+    assert any(p[:, 1].min() > sv for p in b1) and any(p[:, 1].max() < sv for p in b1), b1  # (b) 앞뒤로 나뉜다
+    assert any(((np.abs(p[:, 0] - su) < 3) & (np.abs(p[:, 1] - sv) <= 1)).any()
+               or (p[:, 0].min() < su < p[:, 0].max() and np.abs(p[:, 1] - sv).max() <= 2)
+               for p in by["stop_line"]), by["stop_line"]  # (c) 정지선은 교차점을 지난다
 
     # 20) --overwrite 는 cvat_imported.txt(검수 반영 기록)도 지운다
     with tempfile.TemporaryDirectory() as tmp:
