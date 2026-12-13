@@ -24,10 +24,10 @@ SPLITS = ("train", "val", "test")
 
 
 def z_order(name, classes):
-    """zone 이 아래, 차로 면, crosswalk, ignore, 선(stop_line 이 lane_marking 위)이 가장 위."""
+    """zone 이 아래, 차로 면, crosswalk, 선(stop_line 이 lane_marking 위), ignore 가 가장 위 (원본 render 순서)."""
     if name in {z["name"] for z in classes["zones"]}:
         return 0
-    return {"crosswalk": 2, "ignore": 3, "lane_marking": 4, "stop_line": 5}.get(name, 1)
+    return {"crosswalk": 2, "lane_marking": 4, "stop_line": 5, "ignore": 6}.get(name, 1)
 
 
 def cls_name(classes, cls_id):
@@ -189,11 +189,12 @@ def _shape_data(el):
 
 
 def rasterize(shapes, w, h, classes):
-    """도형 → (semantic 마스크, zone 비트마스크, 모르는 도형 Counter). semantic 은 z_order 순으로 덮는다."""
+    """도형 → (semantic 마스크, zone 비트마스크, 모르는 도형 Counter). semantic 은 z_order 순으로 덮고,
+    ignore 는 XML z_order 와 상관없이 마지막에 덮는다 (원본 render 에서 far_ignore 가 선 위를 덮는 것과 같게)."""
     sem_id = {c["name"]: c["id"] for c in classes["semantic"]}
     zone_bit = {z["name"]: z["bit"] for z in classes["zones"]}
     semantic, zones, skipped = np.zeros((h, w), np.uint8), np.zeros((h, w), np.uint8), Counter()
-    for label, kind, pts, _ in sorted(shapes, key=lambda s: s[3]):
+    for label, kind, pts, _ in sorted(shapes, key=lambda s: (s[0] == "ignore", s[3])):
         if kind == "mask" and (label in zone_bit or label in sem_id and label != "background"):
             left, top, crop = pts
             layer = np.zeros((h, w), bool)
@@ -220,31 +221,52 @@ def rasterize(shapes, w, h, classes):
     return semantic, zones, skipped
 
 
+def _imwrite(path, arr):
+    """cv2.imwrite 는 실패해도 False 만 돌려주므로 예외로 바꾼다."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        ok = cv2.imwrite(str(path), arr)
+    except cv2.error as e:
+        raise OSError(f"쓰기 실패: {path}: {e}") from e
+    if not ok:
+        raise OSError(f"쓰기 실패: {path}")
+
+
 def import_cvat(src, out, classes, overlay):
-    """검수한 XML/zip 의 이미지만 out/<split>/masks, zones 와 out/overlays/pass 를 다시 쓴다. 반환: 다시 쓴 장 수."""
-    out, done, missing, skipped = Path(out), [], [], Counter()
-    for name, w, h, shapes in read_xml(src):
-        stem = Path(name).stem
-        split = next((s for s in SPLITS if (out / s / "images" / f"{stem}.jpg").exists()), None)
-        img = cv2.imread(str(out / split / "images" / f"{stem}.jpg")) if split else None
-        if img is None or img.shape[:2] != (h, w):
-            missing.append(name)
-            continue
-        semantic, zones, sk = rasterize(shapes, w, h, classes)
-        skipped.update(sk)
-        for sub, arr in (("masks", semantic), ("zones", zones)):
-            (out / split / sub).mkdir(parents=True, exist_ok=True)
-            cv2.imwrite(str(out / split / sub / f"{stem}.png"), arr)
-        (out / "overlays" / "pass").mkdir(parents=True, exist_ok=True)
-        cv2.imwrite(str(out / "overlays" / "pass" / f"{stem}.jpg"), overlay(img, semantic, zones))
-        done.append(stem)
+    """검수한 XML/zip 의 이미지만 out/<split>/masks, zones 와 out/overlays/pass 를 다시 쓴다. 반환: 다시 쓴 장 수.
+
+    지원하지 않는 도형이나 모르는 라벨이 하나라도 든 이미지는 아무것도 쓰지 않고 건너뛴다 (끝에 이름·사유 출력).
+    도형이 없는 이미지는 빈 마스크로 반영한다. 세 파일을 다 쓴 이미지만 cvat_imported.txt 에 남긴다.
+    """
+    out, done, missing, rejected = Path(out), [], [], []
     log = out / "cvat_imported.txt"  # 검수 반영한 이미지 기록
-    old = log.read_text().split() if log.exists() else []
-    log.write_text("".join(f"{s}\n" for s in sorted(set(old) | set(done))))
+    try:
+        for name, w, h, shapes in read_xml(src):
+            stem = Path(name).stem
+            split = next((s for s in SPLITS if (out / s / "images" / f"{stem}.jpg").exists()), None)
+            img = cv2.imread(str(out / split / "images" / f"{stem}.jpg")) if split else None
+            if img is None or img.shape[:2] != (h, w):
+                missing.append(name)
+                continue
+            semantic, zones, sk = rasterize(shapes, w, h, classes)
+            if sk:
+                rejected.append((name, dict(sk)))
+                continue
+            _imwrite(out / split / "masks" / f"{stem}.png", semantic)
+            _imwrite(out / split / "zones" / f"{stem}.png", zones)
+            _imwrite(out / "overlays" / "pass" / f"{stem}.jpg", overlay(img, semantic, zones))
+            done.append(stem)
+    finally:  # 중간에 예외가 나도 끝까지 쓴 이미지는 기록한다
+        if done:
+            old = log.read_text().split() if log.exists() else []
+            log.write_text("".join(f"{s}\n" for s in sorted(set(old) | set(done))))
     n = len(done)
     print(f"CVAT {n}장 반영 → {out}"
-          + (f", 데이터셋에 없거나 크기가 다른 이미지 {len(missing)}장: {missing[:5]}" if missing else "")
-          + (f"\n경고: 반영하지 못한 도형(종류:라벨) {dict(skipped)}" if skipped else ""))
+          + (f", 데이터셋에 없거나 크기가 다른 이미지 {len(missing)}장: {missing[:5]}" if missing else ""))
+    if rejected:
+        print(f"건너뜀 {len(rejected)}장 (지원하지 않는 도형 또는 모르는 라벨, 종류:라벨 → 개수). 기존 파일은 그대로:")
+        for name, why in rejected:
+            print(f"  {name}: {why}")
     return n
 
 
@@ -288,7 +310,7 @@ def selfcheck(classes, overlay) -> None:
             *zone_bit} <= labels, labels
     z = {s[0]: s[3] for s in shapes}
     assert max(z[n] for n in zone_bit) < z["approach_lane1"] < z["crosswalk"] < min(z["lane_marking"], z["stop_line"])
-    assert all(z["ignore"] < z[n] for n in ("lane_marking", "stop_line"))
+    assert all(z["ignore"] > z[n] for n in ("lane_marking", "stop_line"))  # ignore 가 선 위 (v2-fix-2)
     for label, kind, pts, _ in shapes:
         if kind == "polyline":
             assert ((pts >= 0) & (pts <= [w - 1, h - 1])).all(), pts  # 화면 안으로 잘림
@@ -367,6 +389,46 @@ def selfcheck(classes, overlay) -> None:
         expz[100:110, 100:120] = crop
         assert (((bzones & zone_bit["detection_area"]) > 0) == expz).all()
         assert bsk == Counter({"box:approach_lane1": 1}), bsk
+
+        # 가져오기 안전성: 지원하지 않는 도형·모르는 라벨이 든 이미지는 건너뛴다 (기존 파일 그대로, 기록 안 함)
+        val = ds / "val"
+        before = {sub: (val / sub / "a.png").read_bytes() for sub in ("masks", "zones")}
+        ov_before = (ds / "overlays" / "pass" / "a.jpg").read_bytes()
+        (ds / "cvat_imported.txt").write_text("zz\n")
+        for bad in ('<box label="approach_lane1" xtl="1" ytl="1" xbr="5" ybr="5" z_order="0"/>',
+                    '<polygon label="no_such_label" points="0,0;9,0;9,9" z_order="0"/>'):
+            (tmp / "bad.xml").write_text(f'<annotations><image id="0" name="a.jpg" width="{w}" height="{h}">'
+                                         f'<polygon label="approach_lane1" points="0,0;90,0;90,90" z_order="0"/>'
+                                         f'{bad}</image></annotations>')
+            assert import_cvat(tmp / "bad.xml", ds, classes, overlay) == 0, bad
+            assert {sub: (val / sub / "a.png").read_bytes() for sub in ("masks", "zones")} == before
+            assert (ds / "overlays" / "pass" / "a.jpg").read_bytes() == ov_before
+            assert (ds / "cvat_imported.txt").read_text().split() == ["zz"]
+        # 도형이 하나도 없는 <image> (검수자가 다 지움) 는 빈 마스크로 반영한다
+        (tmp / "empty.xml").write_text(f'<annotations><image id="0" name="a.jpg" width="{w}" height="{h}">'
+                                       f'</image></annotations>')
+        assert import_cvat(tmp / "empty.xml", ds, classes, overlay) == 1
+        for sub in ("masks", "zones"):
+            assert not cv2.imread(str(val / sub / "a.png"), cv2.IMREAD_GRAYSCALE).any(), sub
+        assert (ds / "cvat_imported.txt").read_text().split() == ["a", "zz"]
+        # 세 파일 중 하나라도 못 쓰면 예외로 드러나고 기록에 넣지 않는다
+        (ds / "cvat_imported.txt").write_text("zz\n")
+        (ds / "overlays" / "pass" / "a.jpg").unlink()
+        (ds / "overlays" / "pass" / "a.jpg").mkdir()  # 파일 자리에 폴더 → overlay 쓰기 실패
+        try:
+            import_cvat(xml, ds, classes, overlay)
+            raise AssertionError("쓰기 실패는 예외여야 함")
+        except OSError:
+            pass
+        assert (ds / "cvat_imported.txt").read_text().split() == ["zz"]
+
+    # 가져올 때 ignore 는 선 위에 덮는다 (원본 render 와 같은 우선순위), XML z_order 와 무관
+    ign_sq = np.array([[100.0, 100], [200, 100], [200, 200], [100, 200]])
+    for zi, zl in ((3, 4), (9, 0)):
+        isem, _, _ = rasterize([("ignore", "polygon", ign_sq, zi),
+                                ("lane_marking", "polyline", np.array([[50.0, 150], [250, 150]]), zl),
+                                ("stop_line", "polyline", np.array([[150.0, 50], [150, 230]]), zl + 1)], w, h, classes)
+        assert (isem[100:201, 100:201] == sem_id["ignore"]).all() and (isem == sem_id["lane_marking"]).any()
 
     # 절개선은 구멍을 반드시 연다: 대각선으로만 닿는 윤곽점, 이어진 구멍 여러 개, 화면 가장자리 구멍
     for holes_at in ([(5, 5)], [(5, 5), (6, 6)], [(3, 3), (3, 8), (8, 3), (8, 8), (5, 6)], [(1, 10)]):
