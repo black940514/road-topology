@@ -563,6 +563,7 @@ def _rightmost(cands, ref, outgoing):
         if v is None:
             continue
         a, b = (ref, v) if outgoing else (v, ref)
+        # mapeye GeoMath.cross 와 달리 단위벡터끼리 외적한다: 꼭짓점 간격(끝 선분 길이)이 판정을 바꾸지 않게
         cross = a[0] * b[1] - a[1] * b[0]
         if cross < best_cross:
             best, best_cross = c, cross
