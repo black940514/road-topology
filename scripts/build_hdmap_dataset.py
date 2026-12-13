@@ -286,6 +286,252 @@ def h_error_px(cam, hjson, sample_xyz):
     return float(np.nanmedian(np.linalg.norm(q - px[inside], axis=1)))
 
 
+# ── 클래스 매핑 ───────────────────────────────────────────────────────────
+ROAD, LANE, CENTER_LINE, STOP_LINE, CROSSWALK = 1, 2, 3, 4, 5
+B2_KIND_CLASS = {"503": LANE, "506": LANE, "501": CENTER_LINE, "530": STOP_LINE}
+B2_WIDTH_M = {LANE: 0.15, CENTER_LINE: 0.15, STOP_LINE: 0.40}
+CROSSWALK_KIND = "5321"
+DEFAULT_HALF_LANE_M = 1.8
+KEEP_TYPES = ("A2_LINK", "B2_SURFACELINEMARK", "B3_SURFACEMARK")
+
+PRESET_COLS = (
+    "id", "cctvId", "presetId", "imageWidth", "imageHeight", "status", "enabled", "homographyMatrix",
+    "cameraRotationPitch", "cameraRotationYaw", "cameraRotationRoll", "cameraFov",
+    "calibX", "calibY", "calibZ", "referenceFrame",
+)
+MANIFEST_COLS = (
+    "region", "cctvId", "presetId", "stem", "split", "ok", "reason", "cam_dist_m", "fov",
+    "cam_height_m", "h_err_px", "road_frac", "lane_px", "n_feats", "road_iou",
+)
+
+
+# ── 입력 로드 ─────────────────────────────────────────────────────────────
+def load_hdmap(dump, cache):
+    """HDMAP_INFO 덤프에서 A2/B2/B3(횡단보도) 피처를 읽는다. 결과는 cache 에 pickle 로 저장한다."""
+    if cache.exists() and cache.stat().st_mtime >= dump.stat().st_mtime:
+        with cache.open("rb") as f:
+            return pickle.load(f)
+    feats, skipped = [], Counter()
+    with gzip.open(dump, "rt", encoding="utf-8", errors="replace") as f:
+        for row in iter_rows(f, "HDMAP_INFO"):
+            typ = row[10]
+            if typ not in KEEP_TYPES:
+                continue
+            attr = json.loads(row[11])
+            kind = str(attr.get("kind", ""))
+            if typ == "B3_SURFACEMARK" and kind != CROSSWALK_KIND:
+                continue
+            try:
+                parts = attach_z(parse_mysql_geom(row[3]), json.loads(row[4]))
+            except (ValueError, struct.error):
+                skipped["bad_geometry"] += 1
+                continue
+            if not parts:
+                skipped["no_z"] += 1
+                continue
+            feats.append({
+                "type": typ, "kind": kind, "id": str(attr.get("id", row[0])),
+                "l": attr.get("l_LinkId", ""), "r": attr.get("r_LinkId", ""), "parts": parts,
+            })
+    bbox = np.array([
+        [min(p[:, 0].min() for p in ft["parts"]), min(p[:, 1].min() for p in ft["parts"]),
+         max(p[:, 0].max() for p in ft["parts"]), max(p[:, 1].max() for p in ft["parts"])]
+        for ft in feats
+    ])
+    hd = {"feats": feats, "bbox": bbox}
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    with cache.open("wb") as f:
+        pickle.dump(hd, f, protocol=pickle.HIGHEST_PROTOCOL)
+    print(f"HD맵 피처 {len(feats):,}개 로드 (건너뜀: {dict(skipped)}) → 캐시 {cache}")
+    return hd
+
+
+def load_cameras(tgz):
+    """본부 tgz 에서 CCTV 위치와 preset 행을 읽는다. 지정한 컬럼만 메모리에 담는다."""
+    region = re.sub(r"^mapeye-db-|-\d{8}_\d{4}$", "", tgz.name.removesuffix(".tgz"))
+    with tarfile.open(tgz) as tar:
+        def table(name, keep):
+            member = next(m for m in tar.getmembers() if m.name.endswith(f"/{name}.sql.gz"))
+            text = gzip.decompress(tar.extractfile(member).read()).decode("utf-8", "replace")
+            return list(iter_rows(text.split("\n"), name, keep))
+
+        meta = {r["cctvId"]: (r["utmX"], r["utmY"]) for r in table("CCTV_META", ("cctvId", "utmX", "utmY"))}
+        presets = table("CALIB_PRESET", PRESET_COLS)
+    return region, meta, presets
+
+
+# ── 마스크 생성 ───────────────────────────────────────────────────────────
+def road_half_width(link, lines_by_link):
+    """차로 중심선에서 붙어 있는 차선까지의 거리(중앙값). 차선을 못 찾으면 1.8m."""
+    boundary = lines_by_link.get(link["id"])
+    if not boundary:
+        return DEFAULT_HALF_LANE_M
+    b = np.concatenate(boundary)[:, :2]
+    a = np.concatenate([densify(p) for p in link["parts"]])[:, :2]
+    d = np.sqrt(((a[:, None, :] - b[None, :, :]) ** 2).sum(-1)).min(axis=1)
+    return float(np.clip(np.median(d), 1.2, 3.0))
+
+
+def render(cam, hd, w, h, max_range):
+    """카메라 주변 HD맵을 (h,w) 마스크로 그린다.
+
+    반환: (마스크, max_range 안의 링크 점 (n,3), 선택된 피처 수)
+    """
+    r = max_range + 100
+    bb = hd["bbox"]
+    sel = np.flatnonzero(
+        (bb[:, 2] >= cam.x - r) & (bb[:, 0] <= cam.x + r) & (bb[:, 3] >= cam.y - r) & (bb[:, 1] <= cam.y + r)
+    )
+    feats = [hd["feats"][i] for i in sel]
+    links = [ft for ft in feats if ft["type"] == "A2_LINK"]
+    lines = [ft for ft in feats if ft["type"] == "B2_SURFACELINEMARK"]
+    marks = [ft for ft in feats if ft["type"] == "B3_SURFACEMARK"]
+
+    lines_by_link = defaultdict(list)
+    for ft in lines:
+        for key in (ft["l"], ft["r"]):
+            if key:
+                lines_by_link[key].extend(densify(p) for p in ft["parts"])
+
+    mask = np.zeros((h, w), np.uint8)
+    for ft in links:  # road
+        half = road_half_width(ft, lines_by_link)
+        for part in ft["parts"]:
+            draw_strip(mask, cam, part, half, ROAD, max_range, min_px=0)
+    for ft in marks:  # crosswalk
+        for part in ft["parts"]:
+            draw_polygon(mask, cam, part, CROSSWALK, max_range)
+    for cls in (LANE, CENTER_LINE, STOP_LINE):  # 뒤에 그린 것이 덮는다
+        for ft in lines:
+            if B2_KIND_CLASS.get(ft["kind"]) == cls:
+                for part in ft["parts"]:
+                    draw_strip(mask, cam, part, B2_WIDTH_M[cls] / 2, cls, max_range)
+
+    link_pts = np.concatenate([densify(p) for ft in links for p in ft["parts"]]) if links else np.zeros((0, 3))
+    link_pts = link_pts[np.hypot(link_pts[:, 0] - cam.x, link_pts[:, 1] - cam.y) <= max_range]
+    if len(link_pts):
+        far_ignore(mask, cam, float(np.median(link_pts[:, 2])), max_range)
+    return mask, link_pts, len(feats)
+
+
+# ── 필터와 저장 ───────────────────────────────────────────────────────────
+def split_of(cctv_id):
+    """cctvId 해시로 split 을 정한다 (약 80/10/10). 같은 카메라는 항상 같은 split."""
+    bucket = int(hashlib.md5(cctv_id.encode()).hexdigest(), 16) % 10
+    return "val" if bucket == 0 else "test" if bucket == 1 else "train"
+
+
+def road_iou(mask, pred_path):
+    """투영 road(1~5)와 예측 road(0 이 아닌 픽셀)의 IoU. 예측 파일이 없으면 nan."""
+    pred = cv2.imread(str(pred_path), cv2.IMREAD_GRAYSCALE)
+    if pred is None:
+        return float("nan")
+    pred = cv2.resize(pred, mask.shape[::-1], interpolation=cv2.INTER_NEAREST) > 0
+    valid = mask != IGNORE
+    gt = (mask > 0) & valid
+    pred &= valid
+    union = (gt | pred).sum()
+    return float((gt & pred).sum() / union) if union else float("nan")
+
+
+def build_one(p, meta_xy, hd, a):
+    """preset 한 행을 처리한다. 반환: (manifest 행, 프레임 원본 바이트, 영상, 마스크)."""
+    stem = re.sub(r"[^A-Za-z0-9._()-]", "_", f"{p['cctvId']}__{p['presetId'] or p['id']}")
+    rec = dict.fromkeys(MANIFEST_COLS, "")
+    rec.update(cctvId=p["cctvId"], presetId=p["presetId"], stem=stem, split=split_of(p["cctvId"]), ok=0)
+
+    need = ("cameraFov", "cameraRotationPitch", "cameraRotationYaw", "calibX", "calibY", "calibZ", "referenceFrame")
+    if p["enabled"] != 1 or p["status"] != "CALIBRATED" or any(p[k] is None for k in need):
+        rec["reason"] = "not_calibrated"
+        return rec, None, None, None
+    rec["fov"] = p["cameraFov"]
+    raw = base64.b64decode(p["referenceFrame"].split(",", 1)[-1])
+    img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        rec["reason"] = "bad_frame"
+        return rec, None, None, None
+
+    reasons = []
+    if not 2.0 <= p["cameraFov"] <= 120.0:
+        rec["reason"] = "bad_fov"
+        return rec, raw, img, None
+    if meta_xy is None or None in meta_xy:
+        reasons.append("no_meta_position")
+    else:
+        dist = float(np.hypot(p["calibX"] - meta_xy[0], p["calibY"] - meta_xy[1]))
+        rec["cam_dist_m"] = round(dist, 1)
+        if dist > a.max_cam_dist:
+            reasons.append("borrowed_calib")
+
+    h, w = img.shape[:2]
+    cam = Camera(
+        fov=p["cameraFov"], pitch=p["cameraRotationPitch"], yaw=p["cameraRotationYaw"],
+        roll=p["cameraRotationRoll"] or 0, x=p["calibX"], y=p["calibY"], z=p["calibZ"],
+        w=p["imageWidth"] or w, h=p["imageHeight"] or h,
+    )
+    mask, link_pts, n_feats = render(cam, hd, w, h, a.max_range)
+    rec["n_feats"] = n_feats
+    rec["road_frac"] = round(float(((mask > 0) & (mask != IGNORE)).mean()), 4)
+    rec["lane_px"] = int(np.isin(mask, (LANE, CENTER_LINE)).sum())
+    if len(link_pts):
+        rec["cam_height_m"] = round(float(cam.z - np.median(link_pts[:, 2])), 2)
+    if rec["road_frac"] < a.min_road_frac:
+        reasons.append("no_road")
+    if rec["lane_px"] == 0:
+        reasons.append("no_lane")
+
+    err = h_error_px(cam, p["homographyMatrix"], link_pts)
+    if not np.isnan(err):
+        rec["h_err_px"] = round(err, 2)
+        if err > a.max_h_err:
+            reasons.append("h_mismatch")
+
+    if a.road_pred_dir is not None:
+        iou = road_iou(mask, a.road_pred_dir / f"{stem}.png")
+        if not np.isnan(iou):
+            rec["road_iou"] = round(iou, 3)
+            if iou < a.min_road_iou:
+                reasons.append("low_road_iou")
+
+    rec["reason"] = ",".join(reasons)
+    rec["ok"] = int(not reasons)
+    return rec, raw, img, mask
+
+
+_PALETTE = np.zeros((256, 3), np.uint8)  # BGR
+_PALETTE[ROAD] = (128, 128, 128)
+_PALETTE[LANE] = (255, 255, 255)
+_PALETTE[CENTER_LINE] = (0, 200, 255)
+_PALETTE[STOP_LINE] = (0, 0, 255)
+_PALETTE[CROSSWALK] = (255, 0, 255)
+_PALETTE[IGNORE] = (80, 0, 0)
+
+
+def overlay(img, mask):
+    """검수용: 마스크를 영상 위에 반투명으로 얹는다."""
+    blend = (0.5 * img + 0.5 * _PALETTE[mask]).astype(np.uint8)
+    return np.where((mask > 0)[..., None], blend, img)
+
+
+OUT_ITEMS = ("train", "val", "test", "overlays", "manifest.csv")
+
+
+def prepare_out(out, overwrite):
+    """이전 산출물이 있으면 --overwrite 일 때만 지운다. 이 스크립트가 만든 항목만 지운다."""
+    existing = [out / name for name in OUT_ITEMS if (out / name).exists()]
+    if existing and not overwrite:
+        sys.exit(f"{out} 에 이전 산출물이 있습니다. 덮어쓰려면 --overwrite 를 주세요.")
+    for path in existing:
+        shutil.rmtree(path) if path.is_dir() else path.unlink()
+    out.mkdir(parents=True, exist_ok=True)
+
+
+def write_bytes(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+
+
 def selfcheck() -> None:
     # 1) SQL 덤프 파서
     line = (
@@ -353,17 +599,117 @@ def selfcheck() -> None:
     assert h_error_px(cam_yawed, hjson, grid) > 5
     assert np.isnan(h_error_px(cam, None, grid))
 
+    # 6) render: 차로 2개(링크 2개) + 가운데 차선 + 왼쪽 중앙선 + 정지선 + 횡단보도
+    def feat(typ, kind, fid, pts, left="", right=""):
+        return {"type": typ, "kind": kind, "id": fid, "l": left, "r": right, "parts": [np.array(pts, float)]}
+
+    feats = [
+        feat("A2_LINK", "", "L1", [[998.2, 2010, 0], [998.2, 2200, 0]]),
+        feat("A2_LINK", "", "L2", [[1001.8, 2010, 0], [1001.8, 2200, 0]]),
+        feat("B2_SURFACELINEMARK", "503", "b1", [[1000, 2010, 0], [1000, 2200, 0]], "L1", "L2"),
+        feat("B2_SURFACELINEMARK", "501", "b2", [[996.4, 2010, 0], [996.4, 2200, 0]], "", "L1"),
+        feat("B2_SURFACELINEMARK", "505", "b3", [[1003.6, 2010, 0], [1003.6, 2200, 0]], "L2", ""),
+        feat("B2_SURFACELINEMARK", "530", "b4", [[996.4, 2030, 0], [1003.6, 2030, 0]]),
+        feat("B3_SURFACEMARK", "5321", "c1", [[996.4, 2040, 0], [1003.6, 2040, 0], [1003.6, 2044, 0], [996.4, 2044, 0]]),
+        feat("A2_LINK", "", "FAR", [[5000, 5000, 0], [5000, 5100, 0]]),
+    ]
+    hd = {"feats": feats, "bbox": np.array([[*f["parts"][0][:, :2].min(0), *f["parts"][0][:, :2].max(0)] for f in feats])}
+    mask, link_pts, n = render(cam, hd, 720, 480, 100)
+    assert n == 7  # FAR 는 선택되지 않음
+    assert set(np.unique(mask).tolist()) == {0, 1, 2, 3, 4, 5, IGNORE}
+    assert len(link_pts) and np.hypot(link_pts[:, 0] - cam.x, link_pts[:, 1] - cam.y).max() <= 100
+    assert mask[470, 360] == 2 and mask[470, 330] == 1  # 화면 아래 중앙 = 차선, 그 옆 = 도로
+
+    # 7) split 은 cctvId 만으로 정해진다
+    assert split_of("C-0010-0539E") == split_of("C-0010-0539E")
+    assert {split_of(str(i)) for i in range(200)} == {"train", "val", "test"}
+
+    # 8) build_one: 필터 사유
+    a = argparse.Namespace(max_range=100.0, max_cam_dist=100.0, max_h_err=5.0, min_road_frac=0.03,
+                           min_road_iou=0.5, road_pred_dir=None)
+    ok, buf = cv2.imencode(".jpg", np.full((480, 720, 3), 90, np.uint8))
+    frame = "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode()
+    preset = {"id": 1, "cctvId": "CAM", "presetId": "p1", "enabled": 1, "status": "CALIBRATED",
+              "imageWidth": 720, "imageHeight": 480, "homographyMatrix": None, "cameraFov": 30,
+              "cameraRotationPitch": -10, "cameraRotationYaw": 0, "cameraRotationRoll": 0,
+              "calibX": 1000, "calibY": 2000, "calibZ": 10, "referenceFrame": frame}
+    rec, raw, img, m = build_one(preset, (1000, 2000), hd, a)
+    assert rec["ok"] == 1 and rec["reason"] == "" and m.shape == (480, 720) and raw[:2] == b"\xff\xd8", rec
+    assert abs(rec["cam_height_m"] - 10) < 1e-6
+    assert build_one({**preset, "enabled": 0}, (1000, 2000), hd, a)[0]["reason"] == "not_calibrated"
+    assert build_one({**preset, "cameraFov": 1.0}, (1000, 2000), hd, a)[0]["reason"] == "bad_fov"
+    assert build_one(preset, None, hd, a)[0]["reason"] == "no_meta_position"
+    assert build_one(preset, (1000, 2500), hd, a)[0]["reason"] == "borrowed_calib"
+    far = build_one({**preset, "calibX": 9000, "calibY": 9000}, (9000, 9000), hd, a)[0]
+    assert far["ok"] == 0 and "no_road" in far["reason"]
+
     print("selfcheck OK")
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--selfcheck", action="store_true", help="내장 점검만 실행")
+    ap.add_argument("--db-dump", nargs="+", type=Path, help="본부별 mapeye-db-*.tgz (여러 개 가능)")
+    ap.add_argument("--hdmap-dump", type=Path, help="HDMAP_INFO.sql.gz")
+    ap.add_argument("--out", type=Path, help="출력 폴더 (예: data/hdmap_proj_v1)")
+    ap.add_argument("--limit", type=int, default=0, help="캘리브된 preset 중 앞의 N개만 처리 (파일럿용)")
+    ap.add_argument("--overwrite", action="store_true", help="출력 폴더의 이전 산출물을 지우고 다시 만든다")
+    ap.add_argument("--road-pred-dir", type=Path, help="<stem>.png road 예측 마스크 폴더 (있으면 IoU 필터 적용)")
+    ap.add_argument("--max-range", type=float, default=300.0, help="카메라에서 이 거리(m) 밖은 그리지 않고 ignore")
+    ap.add_argument("--max-cam-dist", type=float, default=100.0, help="CCTV 위치와 calibX/Y 의 허용 거리(m)")
+    ap.add_argument("--max-h-err", type=float, default=5.0, help="자세와 homography 의 허용 차이(px)")
+    ap.add_argument("--min-road-frac", type=float, default=0.03, help="화면에서 도로 계열이 차지해야 하는 최소 비율")
+    ap.add_argument("--min-road-iou", type=float, default=0.5, help="--road-pred-dir 사용 시 최소 IoU")
     a = ap.parse_args()
     if a.selfcheck:
         selfcheck()
         return
-    ap.error("--selfcheck 외의 실행은 아직 구현되지 않았습니다")
+    if not (a.db_dump and a.hdmap_dump and a.out):
+        ap.error("--db-dump, --hdmap-dump, --out 이 모두 필요합니다")
+    for path in (*a.db_dump, a.hdmap_dump):
+        if not path.exists():
+            ap.error(f"파일이 없습니다: {path}")
+
+    prepare_out(a.out, a.overwrite)
+    hd = load_hdmap(a.hdmap_dump, a.out.parent / "hdmap_cache.pkl")
+
+    jobs, seen = [], set()
+    for dump in a.db_dump:
+        region, meta, presets = load_cameras(dump)
+        for p in presets:
+            key = (p["cctvId"], p["presetId"] or p["id"])
+            if key not in seen:
+                seen.add(key)
+                jobs.append((region, meta.get(p["cctvId"]), p))
+    # 해시 순서: --limit 표본이 한 노선에 몰리지 않고, 실행할 때마다 같다.
+    jobs.sort(key=lambda j: hashlib.md5(f"{j[2]['cctvId']}|{j[2]['presetId']}".encode()).hexdigest())
+    if a.limit:
+        jobs = [j for j in jobs if j[2]["enabled"] == 1 and j[2]["status"] == "CALIBRATED"][:a.limit]
+
+    reasons = Counter()
+    with (a.out / "manifest.csv").open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=MANIFEST_COLS)
+        writer.writeheader()
+        for i, (region, meta_xy, p) in enumerate(jobs, 1):
+            rec, raw, img, mask = build_one(p, meta_xy, hd, a)
+            rec["region"] = region
+            writer.writerow(rec)
+            reasons[rec["reason"] or "ok"] += 1
+            if mask is not None:
+                verdict = "pass" if rec["ok"] else "fail"
+                jpg = cv2.imencode(".jpg", overlay(img, mask))[1].tobytes()
+                write_bytes(a.out / "overlays" / verdict / f"{rec['stem']}.jpg", jpg)
+            if rec["ok"]:
+                split = a.out / rec["split"]
+                frame = raw if raw[:2] == b"\xff\xd8" else cv2.imencode(".jpg", img)[1].tobytes()
+                write_bytes(split / "images" / f"{rec['stem']}.jpg", frame)
+                write_bytes(split / "masks" / f"{rec['stem']}.png", cv2.imencode(".png", mask)[1].tobytes())
+            if i % 50 == 0:
+                print(f"  {i}/{len(jobs)}")
+
+    print(f"처리 {len(jobs)}건, 통과 {reasons['ok']}건 → {a.out}")
+    for reason, count in reasons.most_common():
+        print(f"  {reason}: {count}")
 
 
 if __name__ == "__main__":
