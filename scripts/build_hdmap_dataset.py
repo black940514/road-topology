@@ -295,6 +295,7 @@ B2_WIDTH_M = {LANE: 0.15, CENTER_LINE: 0.15, STOP_LINE: 0.40}
 CROSSWALK_KIND = "5321"
 DEFAULT_HALF_LANE_M = 1.8
 KEEP_TYPES = ("A2_LINK", "B2_SURFACELINEMARK", "B3_SURFACEMARK")
+TUNNEL_ROAD_TYPE = "2"  # A2_LINK roadType: 터널
 
 PRESET_COLS = (
     "id", "cctvId", "presetId", "imageWidth", "imageHeight", "status", "enabled", "homographyMatrix",
@@ -336,6 +337,8 @@ def load_hdmap(dump, cache):
             feats.append({
                 "type": typ, "kind": kind, "id": str(attr.get("id", row[0])),
                 "l": attr.get("l_LinkId", ""), "r": attr.get("r_LinkId", ""), "parts": parts,
+                "road_type": str(attr.get("roadType", "")),
+                "nodes": (attr.get("fromNodeId", ""), attr.get("toNodeId", "")),
             })
     if not feats:
         sys.exit(f"{dump}: 남은 HD맵 피처가 0개입니다 (건너뜀: {dict(skipped)})")
@@ -367,6 +370,38 @@ def load_cameras(tgz):
 
 
 # ── 마스크 생성 ───────────────────────────────────────────────────────────
+def own_carriageway(links, cam_x, cam_y):
+    """터널이면 카메라가 있는 굴의 링크 id 집합, 아니면 None (거르지 않음).
+
+    가장 가까운 링크에서 출발해 좌우 인접(l/r) 또는 노드를 공유하는 링크를 따라간다.
+    옆 굴은 노드도 좌우 인접도 공유하지 않으므로 빠진다.
+    """
+    if not links:
+        return None
+
+    def dist(ft):
+        return min(float(np.hypot(q[:, 0] - cam_x, q[:, 1] - cam_y).min()) for q in map(densify, ft["parts"]))
+
+    start = min(links, key=dist)
+    if start.get("road_type") != TUNNEL_ROAD_TYPE:
+        return None
+    by_id = {ft["id"]: ft for ft in links}
+    by_node = defaultdict(list)
+    for ft in links:
+        for node in ft.get("nodes", ()):
+            if node:
+                by_node[node].append(ft["id"])
+    own, todo = {start["id"]}, [start["id"]]
+    while todo:
+        ft = by_id[todo.pop()]
+        neighbors = [ft["l"], ft["r"], *(i for node in ft.get("nodes", ()) if node for i in by_node[node])]
+        for i in neighbors:
+            if i in by_id and i not in own:
+                own.add(i)
+                todo.append(i)
+    return own
+
+
 def road_half_width(link, lines_by_link):
     """차로 중심선에서 붙어 있는 차선까지의 거리(중앙값). 차선을 못 찾으면 1.8m."""
     boundary = lines_by_link.get(link["id"])
@@ -392,6 +427,10 @@ def render(cam, hd, w, h, max_range):
     links = [ft for ft in feats if ft["type"] == "A2_LINK"]
     lines = [ft for ft in feats if ft["type"] == "B2_SURFACELINEMARK"]
     marks = [ft for ft in feats if ft["type"] == "B3_SURFACEMARK"]
+    own = own_carriageway(links, cam.x, cam.y)
+    if own is not None:  # 터널: 옆 굴의 지도가 벽에 그려지지 않게 한다
+        links = [ft for ft in links if ft["id"] in own]
+        lines = [ft for ft in lines if ft["l"] in own or ft["r"] in own]
 
     lines_by_link = defaultdict(list)
     for ft in lines:
@@ -654,6 +693,34 @@ def selfcheck() -> None:
     far = build_one({**preset, "calibX": 9000, "calibY": 9000}, (9000, 9000), hd, a)[0]
     assert far["ok"] == 0 and "no_road" in far["reason"]
 
+    # 9) 터널: 카메라가 있는 굴(가장 가까운 링크와 이어진 링크)만 남긴다
+    def tlink(fid, pts, left="", right="", nodes=("", ""), road_type="2"):
+        return {**feat("A2_LINK", "", fid, pts, left, right), "road_type": road_type, "nodes": nodes}
+
+    own_a = tlink("T1", [[998.2, 2010, 0], [998.2, 2100, 0]], right="T2", nodes=("n1", "n2"))
+    own_b = tlink("T2", [[1001.8, 2010, 0], [1001.8, 2100, 0]], left="T1", nodes=("n3", "n4"))
+    own_c = tlink("T3", [[998.2, 2100, 0], [998.2, 2200, 0]], nodes=("n2", "n5"))  # T1 과 노드 n2 공유
+    opp = tlink("OPP", [[1030, 2010, 0], [1030, 2200, 0]], nodes=("n8", "n9"))     # 옆 굴: 이어지지 않음
+    tunnel_links = [own_a, own_b, own_c, opp]
+    assert own_carriageway(tunnel_links, 1000, 2000) == {"T1", "T2", "T3"}
+    assert own_carriageway([{**ft, "road_type": "1"} for ft in tunnel_links], 1000, 2000) is None  # 야외
+    assert own_carriageway([], 1000, 2000) is None
+    assert own_carriageway(links=[ft for ft in feats if ft["type"] == "A2_LINK"], cam_x=1000, cam_y=2000) is None  # 키 없는 옛 피처
+
+    tfeats = tunnel_links + [
+        feat("B2_SURFACELINEMARK", "503", "t1", [[1000, 2010, 0], [1000, 2200, 0]], "T1", "T2"),
+        feat("B2_SURFACELINEMARK", "503", "t2", [[1028.2, 2010, 0], [1028.2, 2200, 0]], "OPP", ""),
+        feat("B2_SURFACELINEMARK", "503", "t3", [[1002, 2010, 0], [1002, 2200, 0]]),  # 링크 참조 없음
+    ]
+    thd = {"feats": tfeats, "bbox": np.array([[*f["parts"][0][:, :2].min(0), *f["parts"][0][:, :2].max(0)] for f in tfeats])}
+    with_filter, _, _ = render(cam, thd, 720, 480, 300)
+    for ft in tfeats:
+        ft["road_type"] = "1"
+    without_filter, _, _ = render(cam, thd, 720, 480, 300)
+    for cls in (ROAD, LANE):
+        assert (with_filter == cls).sum() < (without_filter == cls).sum(), cls  # 옆 굴과 참조 없는 선이 빠짐
+    assert (with_filter == LANE).sum() > 0 and with_filter[470, 360] == LANE  # 자기 굴 차선은 남음
+
     print("selfcheck OK")
 
 
@@ -682,7 +749,7 @@ def main() -> None:
             ap.error(f"파일이 없습니다: {path}")
 
     prepare_out(a.out, a.overwrite)
-    hd = load_hdmap(a.hdmap_dump, a.out.parent / "hdmap_cache.pkl")
+    hd = load_hdmap(a.hdmap_dump, a.out.parent / "hdmap_cache_v2.pkl")
 
     jobs, seen = [], set()
     for dump in a.db_dump:
