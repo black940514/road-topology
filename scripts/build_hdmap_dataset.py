@@ -252,18 +252,52 @@ def draw_polygon(mask, cam, xyz, value, max_range, near=1.0):
     cv2.fillPoly(mask, [np.round(px).astype(np.int32)], int(value))
 
 
-def drawn_runs(uv, keep, mask):
-    """중심선 화면 좌표 uv (n,2) 에서 draw_strip 이 칠한 조각(keep)만, 끝점이 IGNORE 픽셀이 아닌 연속 구간 목록."""
+def drawn_runs(uv, keep, mask, drawn_as=None, step=0.5):
+    """중심선 화면 좌표 uv (n,2) 에서 polyline 으로 낼 연속 구간 목록.
+
+    draw_strip 이 칠한 조각(keep)만 화면 사각형으로 자른 뒤, step(px) 간격 점마다 마스크를 보고
+    IGNORE 가 아니고 (drawn_as 를 주면) 그 클래스 중 하나로 칠해진 점만 남긴다. 경계에서 선을 자르므로
+    가운데만 무효인 선분은 둘로 나뉘고, 한쪽 끝만 무효면 유효한 쪽이 남는다.
+    구간 점 = 원래 꼭짓점 + 화면 경계 교점 + 유효 구간 경계 점 (경계 점이 앞 점과 1 px 미만이면 생략).
+    """
     h, w = mask.shape
+    ok = mask != IGNORE
+    if drawn_as is not None:
+        ok &= np.isin(mask, drawn_as)
+    runs, cur = [], []
+
+    def close():
+        if len(cur) >= 2:
+            runs.append(np.array(cur))
+        cur.clear()
+
     with np.errstate(invalid="ignore"):
         fin = np.isfinite(uv).all(axis=1) & (np.abs(uv) < 1e5).all(axis=1)
-    r = np.where(fin[:, None], np.round(np.nan_to_num(uv)), -1).astype(np.int64)
-    inside = fin & (r[:, 0] >= 0) & (r[:, 0] < w) & (r[:, 1] >= 0) & (r[:, 1] < h)
-    ign = np.zeros(len(uv), bool)
-    ign[inside] = mask[r[inside, 1], r[inside, 0]] == IGNORE
-    seg = keep & ~ign[:-1] & ~ign[1:]
-    d = np.diff(np.r_[0, seg.astype(np.int8), 0])
-    return [uv[s:e + 1] for s, e in zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1))]
+    for i in range(len(uv) - 1):
+        a, b = uv[i], uv[i + 1]
+        s = hdmap_cvat._clip_seg(a, b, w - 1, h - 1) if keep[i] and fin[i] and fin[i + 1] else None
+        if s is None:
+            close()
+            continue
+        p, q = s
+        if not np.array_equal(p, a):  # 화면 밖에서 들어옴
+            close()
+        n = max(1, int(np.ceil(np.hypot(*(q - p)) / step)))
+        pts = p + (q - p) * np.linspace(0, 1, n + 1)[:, None]
+        r = np.round(pts).astype(np.int64)
+        good = ok[r[:, 1], r[:, 0]]
+        for j in range(n + 1):
+            if good[j]:
+                if not cur or j == n:  # 구간 시작 또는 선분 끝 꼭짓점
+                    cur.append(pts[j])
+            elif cur:  # 유효 → 무효: 마지막 유효 점에서 자른다
+                if j and np.hypot(*(pts[j - 1] - cur[-1])) >= 1.0:
+                    cur.append(pts[j - 1])
+                close()
+        if not np.array_equal(q, b):  # 화면 밖으로 나감
+            close()
+    close()
+    return runs
 
 
 def far_ignore(mask, cam, ground_z, max_range):
@@ -501,6 +535,29 @@ def line_len(xyz):
     return float(np.hypot(*np.diff(xyz[:, :2], axis=0).T).sum())
 
 
+def parts_len(parts):
+    """파트 길이의 합. 파트 사이 간격은 넣지 않는다."""
+    return sum(line_len(p) for p in parts)
+
+
+def tail_parts(parts, m):
+    """파트 목록의 끝에서 파트 길이로만 m(m) 만큼 남긴다. 파트 경계는 그대로 둔다."""
+    out = []
+    for p in parts[::-1]:
+        length = line_len(p)
+        if length >= m:
+            out.append(tail(p, m))
+            break
+        out.append(p)
+        m -= length
+    return out[::-1]
+
+
+def flip(parts):
+    """파트 목록을 진행 방향 반대로: 파트 순서와 각 파트의 점 순서를 뒤집는다."""
+    return [p[::-1] for p in parts[::-1]]
+
+
 def tail(xyz, m):
     """선의 끝에서 m(m) 만큼만 남긴다."""
     rev = xyz[::-1]
@@ -529,7 +586,10 @@ def road_class(ft, cam, max_range, near=1.0):
 
 
 def signal_wait_lines(links):
-    """교차로(linkType 1) 링크의 fromNode 에서 비교차로 앞 링크를 거슬러 누적 50 m 구간 (mapeye collectApproachChain)."""
+    """교차로(linkType 1) 링크의 fromNode 에서 비교차로 앞 링크를 거슬러 누적 50 m 구간 (mapeye collectApproachChain).
+
+    반환: 칠할 (n,3) 선 목록. 여러 파트 링크는 파트별로 낸다 (간격은 칠하지도, 길이에 넣지도 않는다).
+    """
     by_to = defaultdict(list)
     for ft in links:
         if ft.get("nodes", ("", ""))[1]:
@@ -548,17 +608,16 @@ def signal_wait_lines(links):
             if pred is None:
                 break
             visited.add(pred["id"])
-            line = link_line(pred)
-            length, rest = line_len(line), SIGNAL_BACK_M - acc
-            out.append(line if length <= rest else tail(line, rest))
+            length, rest = parts_len(pred["parts"]), SIGNAL_BACK_M - acc
+            out.extend(tail_parts(pred["parts"], rest))
             acc += min(length, rest)
             node = pred["nodes"][0]
     return out
 
 
 def _end_vec(ft, outgoing):
-    """노드 접속 방향 단위 벡터: outgoing 이면 처음 두 점, 아니면 마지막 두 점."""
-    line = link_line(ft)
+    """노드 접속 방향 단위 벡터: outgoing 이면 첫 파트의 처음 두 점, 아니면 마지막 파트의 마지막 두 점."""
+    line = ft["parts"][0] if outgoing else ft["parts"][-1]
     if len(line) < 2:
         return None
     a, b = (line[0], line[1]) if outgoing else (line[-2], line[-1])
@@ -585,7 +644,8 @@ def _rightmost(cands, ref, outgoing):
 def merge_diverge_links(links, merge_nodes):
     """합류/분기 노드(nodeType 7)의 가장 오른쪽 링크 + 체인 (mapeye MergeDivergeLaneService).
 
-    HD맵 전체 링크로 한 번 부른다 (load_hdmap). 반환 {MERGE: [(링크 id, (n,3) 선)], DIVERGE: [...]}.
+    HD맵 전체 링크로 한 번 부른다 (load_hdmap). 반환 {MERGE: [(링크 id, [(n,3) 파트, ...])], DIVERGE: [...]}.
+    파트는 따로 둔다: 길이는 파트 길이만 더하고(간격 제외), 칠할 때도 파트별로 그린다.
     합계 120 m 상한은 첫 링크에도 적용한다 (mapeye 는 첫 링크를 길이 검사 없이 넣는다):
     첫 링크가 길면 노드 쪽 120 m 만 남긴다 (merge = 노드로 들어오는 끝 쪽, diverge = 노드에서 나가는 시작 쪽).
     """
@@ -609,11 +669,10 @@ def merge_diverge_links(links, merge_nodes):
             cur = _rightmost(cands, ref, outgoing) if ref is not None else None
             if cur is None:
                 continue
-            line = link_line(cur)
-            first = line[::-1] if outgoing else line  # tail 이 노드 쪽을 남기도록
-            first = tail(first, CHAIN_MAX_M)
-            result[bit].append((cur["id"], first[::-1] if outgoing else first))
-            total = min(line_len(line), CHAIN_MAX_M)
+            # tail 이 노드 쪽을 남기도록 분기는 뒤집어 자르고 되돌린다
+            first = tail_parts(flip(cur["parts"]) if outgoing else cur["parts"], CHAIN_MAX_M)
+            result[bit].append((cur["id"], flip(first) if outgoing else first))
+            total = min(parts_len(cur["parts"]), CHAIN_MAX_M)
             for _ in range(CHAIN_MAX_HOPS):  # 합류는 이전 링크, 분기는 다음 링크
                 nxt = [c for c in side.get(cur["nodes"][1] if outgoing else cur["nodes"][0], ()) if valid(c)]
                 if len(nxt) == 1:
@@ -621,10 +680,10 @@ def merge_diverge_links(links, merge_nodes):
                 else:
                     r = _end_vec(cur, not outgoing) if nxt else None
                     cur = _rightmost(nxt, r, outgoing) if r is not None else None
-                if cur is None or total + line_len(link_line(cur)) > CHAIN_MAX_M:
+                if cur is None or total + parts_len(cur["parts"]) > CHAIN_MAX_M:
                     break
-                result[bit].append((cur["id"], link_line(cur)))
-                total += line_len(link_line(cur))
+                result[bit].append((cur["id"], list(cur["parts"])))
+                total += parts_len(cur["parts"])
     return result
 
 
@@ -665,7 +724,8 @@ def render(cam, hd, w, h, max_range, lines_out=None):
         for part in ft["parts"]:
             draw_polygon(mask, cam, part, CROSSWALK, max_range)
     drawn = []  # (클래스, 중심선 화면 좌표, 칠한 조각)
-    for cls in (LANE_MARKING, STOP_LINE):  # 뒤에 그린 것이 덮는다
+    line_order = (LANE_MARKING, STOP_LINE)  # 뒤에 그린 것이 덮는다 (CVAT z_order 도 같은 순서)
+    for cls in line_order:
         for ft in lines:
             if B2_KIND_CLASS.get(ft["kind"]) == cls:
                 for part in ft["parts"]:
@@ -678,7 +738,9 @@ def render(cam, hd, w, h, max_range, lines_out=None):
     if len(link_pts):
         far_ignore(mask, cam, float(np.median(link_pts[:, 2])), max_range)
     for cls, uv, keep in drawn:  # far_ignore 뒤라야 IGNORE 구간을 뺄 수 있다
-        lines_out.extend((cls, run) for run in drawn_runs(uv, keep, mask))
+        # 자기 클래스, 또는 위에 그린 선(정지선)이 덮은 자리까지 잇는다: 가져올 때도 위 선이 덮는다
+        cover = line_order[line_order.index(cls):]
+        lines_out.extend((cls, run) for run in drawn_runs(uv, keep, mask, cover))
 
     zones = np.zeros((h, w), np.uint8)
 
@@ -693,7 +755,7 @@ def render(cam, hd, w, h, max_range, lines_out=None):
     paint(SIGNAL_WAIT, signal_wait_lines(links), LANE_HALF_M)
     visible = {ft["id"] for ft in links}  # 검색 상자와 자기 굴 필터를 통과한 링크
     for bit in (MERGE, DIVERGE):
-        paint(bit, [line for fid, line in hd.get("md", {}).get(bit, ()) if fid in visible], LANE_HALF_M)
+        paint(bit, [p for fid, parts in hd.get("md", {}).get(bit, ()) if fid in visible for p in parts], LANE_HALF_M)
     return mask, zones, link_pts, len(feats)
 
 
@@ -1125,6 +1187,39 @@ def selfcheck() -> None:
     assert rz[at(990, 2090)] & DIVERGE and rz[at(990, 2150)] & DIVERGE and not rz[at(990, 2070)] & DIVERGE
     assert not (rz & MERGE).any()
 
+    # 18b) 여러 파트 링크: 파트 사이 20 m 간격은 칠하지 않고 120 m 길이에도 넣지 않는다 (40 + 67 m)
+    gap = [
+        {**link("RAMP", [[1008, 2025, 0], [1008, 2065, 0]], 2, nodes=("r0", "M")),
+         "parts": [np.array([[1008, 2025, 0], [1008, 2065, 0]], float),
+                   np.array([[1008, 2085, 0], [1008, 2135, 0], [1000, 2150, 0]], float)]},
+        link("MAIN", [[1000, 2030, 0], [1000, 2150, 0]], 1, nodes=("m0", "M")),
+        link("OUT", [[1000, 2150, 0], [1000, 2220, 0]], 1, nodes=("M", "o1")),
+    ]
+    gz = render(cam, mkhd(gap, merge_nodes={"M"}), 720, 480, 300)[1]
+    assert gz[at(1008, 2045)] & MERGE and gz[at(1008, 2110)] & MERGE
+    assert not gz[at(1008, 2075)] & MERGE  # 간격 한가운데
+    assert gz[at(1008, 2028)] & MERGE      # 간격을 길이에 넣으면 시작 7 m 가 잘린다
+
+    # 18c) 체인: 30 m 링크로 이어진 램프는 노드 쪽 첫 링크 + MAX_HOPS(2)개까지만 (합계 105 m < 120 m)
+    chain = [
+        link("R1", [[1015, 2130, 0], [1006, 2142, 0]], 2, nodes=("n1", "M")),  # 15 m
+        link("R2", [[1015, 2100, 0], [1015, 2130, 0]], 2, nodes=("n2", "n1")),
+        link("R3", [[1015, 2070, 0], [1015, 2100, 0]], 2, nodes=("n3", "n2")),
+        link("R4", [[1015, 2040, 0], [1015, 2070, 0]], 2, nodes=("n4", "n3")),
+        link("MAIN", [[1006, 2030, 0], [1006, 2142, 0]], 1, nodes=("m0", "M")),
+        link("OUT", [[1006, 2142, 0], [1006, 2200, 0]], 1, nodes=("M", "o1")),
+    ]
+    cz = render(cam, mkhd(chain, merge_nodes={"M"}), 720, 480, 300)[1]
+    assert cz[at(1015, 2115)] & MERGE and cz[at(1015, 2085)] & MERGE  # R2, R3 (체인)
+    assert not cz[at(1015, 2055)] & MERGE and not cz[at(1006, 2060)] & MERGE  # R4 (hop 초과), 본선
+    assert CHAIN_MAX_HOPS == 2
+
+    # 18d) 가장 오른쪽은 방향각으로: 짧은 60° 선분(A)이 긴 30° 선분(B)보다 오른쪽.
+    #      정규화하지 않은 외적은 -0.87 vs -5 로 B 를 고른다
+    a60 = link("A", [[1000, 2100, 0], [1000.866, 2100.5, 0], [1010, 2110, 0]], 2)
+    b30 = link("B", [[1000, 2100, 0], [1005, 2108.66, 0], [1010, 2130, 0]], 2)
+    assert _rightmost([b30, a60], np.array([0.0, 1.0]), True)["id"] == "A"
+
     # 19) render → CVAT 도형 → XML → 재래스터화: 원본에 없던 lane_marking 이 생기지 않는다
     #     (300 m 범위의 투영 폭 < 1px 조각, ignore 구간, 카메라 뒤 구간은 polyline 에서도 빠진다)
     info = classes_info()
@@ -1144,6 +1239,33 @@ def selfcheck() -> None:
     runs = drawn_runs(uv, np.array([1, 1, 1, 1, 1], bool), im)  # IGNORE 위 점과 무한대 점에서 끊긴다
     assert [r.tolist() for r in runs] == [[[0, 1], [2, 1], [4, 1]]], runs
     assert drawn_runs(uv, np.array([1, 0, 1, 1, 1], bool), np.zeros((10, 10), np.uint8))[0].tolist() == [[0, 1], [2, 1]]
+    # 선분 끝점이 아니라 경계에서 자른다: XML 좌표 자체가 ignore 밖, 그 클래스로 칠한 자리 위에 있어야 한다
+    bm = np.zeros((100, 200), np.uint8)
+    bm[47:54, 10:191] = LANE_MARKING
+    seg = np.array([[10.0, 50], [190, 50]])
+
+    def xml_lines(m):
+        runs = drawn_runs(seg, np.array([True]), m, (LANE_MARKING,))
+        with tempfile.TemporaryDirectory() as tmp:
+            hdmap_cvat.write_xml(Path(tmp) / "b.xml", [("b.jpg", 200, 100, hdmap_cvat.mask_shapes(
+                m, np.zeros_like(m), [(LANE_MARKING, r) for r in runs], info))])
+            got = [p for _, kind, p, _ in hdmap_cvat.read_xml(Path(tmp) / "b.xml")[0][3] if kind == "polyline"]
+        for p in got:
+            r = np.round(p).astype(int)
+            assert (m[r[:, 1], r[:, 0]] != IGNORE).all() and (m[r[:, 1], r[:, 0]] == LANE_MARKING).all(), p
+        return got
+    mid = bm.copy()
+    mid[:, 90:110] = IGNORE  # (a) 가운데만 ignore → 둘로 나뉜다
+    got = xml_lines(mid)
+    assert len(got) == 2 and min(p[:, 0].max() for p in got) < 90 and max(p[:, 0].min() for p in got) > 109, got
+    end = bm.copy()
+    end[:, 150:] = IGNORE  # (b) 한쪽 끝만 ignore → 유효한 쪽이 남는다
+    got = xml_lines(end)
+    assert len(got) == 1 and got[0][:, 0].min() <= 11 and got[0][:, 0].max() >= 148, got
+    stop = bm.copy()
+    stop[40:60, 60:70] = STOP_LINE  # 다른 클래스가 덮은 자리에서도 끊긴다
+    assert len(xml_lines(stop)) == 2
+    assert len(drawn_runs(seg, np.array([True]), stop, (LANE_MARKING, STOP_LINE))) == 1  # 위에 그린 정지선은 잇는다
 
     # 20) --overwrite 는 cvat_imported.txt(검수 반영 기록)도 지운다
     with tempfile.TemporaryDirectory() as tmp:
@@ -1188,7 +1310,8 @@ def main() -> None:
 
     prepare_out(a.out, a.overwrite)
     # 캐시 이름에 덤프 크기를 넣는다: 다른 HD맵 덤프(예: 국도)를 주면 캐시가 따로 생긴다.
-    hd = load_hdmap(a.hdmap_dump, a.out.parent / f"hdmap_cache_v4_{a.hdmap_dump.stat().st_size}.pkl")
+    # v5: md 항목이 (id, 선) 에서 (id, 파트 목록) 으로 바뀌었다. v4 캐시는 읽지 않는다.
+    hd = load_hdmap(a.hdmap_dump, a.out.parent / f"hdmap_cache_v5_{a.hdmap_dump.stat().st_size}.pkl")
     info = classes_info()
     (a.out / "classes.json").write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
     write_bytes(a.out / "cvat" / "labels.json",
