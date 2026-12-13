@@ -53,6 +53,8 @@ def iter_rows(lines, table, keep=None):
             continue
         at = line.find(" VALUES ")
         cols = re.findall(r"`(\w+)`", line[len(prefix):at]) or None
+        if keep and cols is None:
+            raise ValueError(f"{table}: keep 을 줬지만 INSERT 에 컬럼 목록이 없습니다")
         pos = at + len(" VALUES ")
         while pos < len(line) and line[pos] == "(":
             pos += 1
@@ -314,6 +316,8 @@ def load_hdmap(dump, cache):
     feats, skipped = [], Counter()
     with gzip.open(dump, "rt", encoding="utf-8", errors="replace") as f:
         for row in iter_rows(f, "HDMAP_INFO"):
+            if not (isinstance(row, list) and len(row) == 13):
+                sys.exit(f"{dump}: HDMAP_INFO 덤프 형식이 예상과 다릅니다 (컬럼 목록 없는 INSERT, 13컬럼이어야 함)")
             typ = row[10]
             if typ not in KEEP_TYPES:
                 continue
@@ -333,6 +337,8 @@ def load_hdmap(dump, cache):
                 "type": typ, "kind": kind, "id": str(attr.get("id", row[0])),
                 "l": attr.get("l_LinkId", ""), "r": attr.get("r_LinkId", ""), "parts": parts,
             })
+    if not feats:
+        sys.exit(f"{dump}: 남은 HD맵 피처가 0개입니다 (건너뜀: {dict(skipped)})")
     bbox = np.array([
         [min(p[:, 0].min() for p in ft["parts"]), min(p[:, 1].min() for p in ft["parts"]),
          max(p[:, 0].max() for p in ft["parts"]), max(p[:, 1].max() for p in ft["parts"])]
@@ -546,6 +552,11 @@ def selfcheck() -> None:
     assert list(iter_rows([line], "T", keep=("a",))) == [{"a": 1}, {"a": -2.5}]
     assert list(iter_rows(["INSERT INTO `U` VALUES (1,'a'),(2,'b');"], "U")) == [[1, "a"], [2, "b"]]
     assert list(iter_rows([line], "OTHER")) == []
+    try:
+        list(iter_rows(["INSERT INTO `U` VALUES (1,'a');"], "U", keep=("a",)))
+        raise AssertionError("컬럼 목록 없는 INSERT 에 keep → ValueError 여야 함")
+    except ValueError:
+        pass
 
     # 2) MySQL geometry (SRID 4바이트 + WKB)
     ls = struct.pack("<BII", 1, 2, 2) + struct.pack("<4d", 1, 2, 3, 4)
