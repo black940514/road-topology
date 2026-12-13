@@ -6,7 +6,7 @@
     python scripts/build_hdmap_dataset.py \\
         --db-dump mapeye-db-busan-20261208_1744.tgz \\
         --hdmap-dump HDMAP_INFO.sql.gz \\
-        --out data/hdmap_proj_v1
+        --out data/hdmap_proj_v2
 
 설계: docs/superpowers/specs/2026-12-14-hdmap-projection-dataset-design.md
 투영 식은 mapeye 의 CameraProjectionUtils / Pinhole 과 같다.
@@ -25,6 +25,7 @@ import shutil
 import struct
 import sys
 import tarfile
+import tempfile
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -193,11 +194,12 @@ def densify(xyz, step=2.0):
     return np.concatenate(out)
 
 
-def draw_strip(mask, cam, xyz, half_w, value, max_range, near=1.0, min_px=1.0):
-    """선을 지면 폭 2*half_w(m) 의 띠로 투영해 칠한다.
+def draw_strip(mask, cam, xyz, half_w, value, max_range, near=1.0, min_px=1.0, right_w=None):
+    """선을 지면 띠로 투영해 칠한다. 폭은 진행방향 왼쪽 half_w(m), 오른쪽 right_w(m, 기본 half_w).
 
     조각 단위로 버리는 경우: 카메라 앞 near(m) 이내/뒤, max_range 밖, 투영 폭 < min_px.
     """
+    right_w = half_w if right_w is None else right_w
     pts = densify(xyz)
     if len(pts) < 2:
         return
@@ -205,10 +207,11 @@ def draw_strip(mask, cam, xyz, half_w, value, max_range, near=1.0, min_px=1.0):
     d = pts[1:, :2] - pts[:-1, :2]
     length = np.hypot(d[:, 0], d[:, 1])
     ok = length > 1e-6
-    n3 = np.zeros((len(d), 3))
-    n3[ok, 0] = -d[ok, 1] / length[ok] * half_w
-    n3[ok, 1] = d[ok, 0] / length[ok] * half_w
-    quads = np.stack([pts[:-1] + n3, pts[1:] + n3, pts[1:] - n3, pts[:-1] - n3], axis=1)  # (m,4,3)
+    n3 = np.zeros((len(d), 3))  # 진행방향 왼쪽 단위 법선
+    n3[ok, 0] = -d[ok, 1] / length[ok]
+    n3[ok, 1] = d[ok, 0] / length[ok]
+    left, right = n3 * half_w, n3 * right_w
+    quads = np.stack([pts[:-1] + left, pts[1:] + left, pts[1:] - right, pts[:-1] - right], axis=1)  # (m,4,3)
     pc = cam.to_cam(quads.reshape(-1, 3))
     px = cam.to_px(pc, w, h).reshape(-1, 4, 2)
     depth = -pc[:, 2].reshape(-1, 4)
@@ -289,11 +292,35 @@ def h_error_px(cam, hjson, sample_xyz):
 
 
 # ── 클래스 매핑 ───────────────────────────────────────────────────────────
-ROAD, LANE, CENTER_LINE, STOP_LINE, CROSSWALK = 1, 2, 3, 4, 5
-B2_KIND_CLASS = {"503": LANE, "506": LANE, "501": CENTER_LINE, "530": STOP_LINE}
-B2_WIDTH_M = {LANE: 0.15, CENTER_LINE: 0.15, STOP_LINE: 0.40}
+# semantic (masks): 서로 겹치지 않는 클래스
+ROAD_UNKNOWN = 1
+APPROACH = (2, 3, 4)  # 카메라로 다가오는 링크: laneNo 1 / 2 / 3 이상
+RECEDE = (5, 6, 7)    # 카메라에서 멀어지는 링크
+LANE_MARKING, STOP_LINE, CROSSWALK = 8, 9, 10
+ROAD_CLASSES = range(1, 11)  # 도로 계열 (road_frac 필터)
+SEMANTIC_NAMES = {
+    0: "background", 1: "road_unknown", 2: "approach_lane1", 3: "approach_lane2", 4: "approach_lane3plus",
+    5: "recede_lane1", 6: "recede_lane2", 7: "recede_lane3plus", 8: "lane_marking", 9: "stop_line",
+    10: "crosswalk", IGNORE: "ignore",
+}
+B2_KIND_CLASS = {"501": LANE_MARKING, "503": LANE_MARKING, "506": LANE_MARKING, "530": STOP_LINE}
+B2_WIDTH_M = {LANE_MARKING: 0.15, STOP_LINE: 0.40}
 CROSSWALK_KIND = "5321"
 DEFAULT_HALF_LANE_M = 1.8
+MAX_LANE_NO = 90  # laneNo 90 이상은 일반 차로가 아니다 (mapeye MergeDivergeLaneService.MAX_LANE_NO)
+
+# zone (zones): 서로 겹칠 수 있는 영역, 비트마스크
+DETECTION_AREA, SIGNAL_WAIT, MERGE, DIVERGE = 1, 2, 4, 8
+ZONE_NAMES = {DETECTION_AREA: "detection_area", SIGNAL_WAIT: "signal_wait", MERGE: "merge", DIVERGE: "diverge"}
+LANE_HALF_M = 1.75             # mapeye A2Road.LANE_HALF_WIDTH_M
+DETECT_LEFT_M = 1.75 + 1.5     # mapeye 는 close 3.0 m 로 틈을 메운다. 래스터 띠라 왼쪽 여유 1.5 m 로 대신한다
+DETECT_RIGHT_M = 1.75 + 3.5    # 차로 반폭 + 갓길 (mapeye 와 같음)
+REST_LINK_TYPES = {str(i) for i in range(7, 13)}  # 휴게소·졸음쉼터: detection_area 에서 뺀다
+INTERSECTION_LINK_TYPE = "1"
+SIGNAL_BACK_M = 50.0           # mapeye SignalWaitRoiGenerator.MAX_BACK_M
+CHAIN_MAX_HOPS, CHAIN_MAX_M = 2, 120.0  # mapeye MergeDivergeLaneService
+MERGE_NODE_TYPE = 7
+
 KEEP_TYPES = ("A2_LINK", "B2_SURFACELINEMARK", "B3_SURFACEMARK")
 TUNNEL_ROAD_TYPE = "2"  # A2_LINK roadType: 터널
 
@@ -309,17 +336,39 @@ MANIFEST_COLS = (
 
 
 # ── 입력 로드 ─────────────────────────────────────────────────────────────
+def as_int(v):
+    """"3", 3, "3.0" → 3. 비었거나 숫자가 아니면 None."""
+    try:
+        return int(float(v))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def code_str(v):
+    """코드값을 문자열로 맞춘다: 6, "6", "6.0" → "6". 숫자가 아니면 그대로(없으면 "")."""
+    n = as_int(v)
+    return str(n) if n is not None else str(v or "")
+
+
 def load_hdmap(dump, cache):
-    """HDMAP_INFO 덤프에서 A2/B2/B3(횡단보도) 피처를 읽는다. 결과는 cache 에 pickle 로 저장한다."""
+    """HDMAP_INFO 덤프에서 A2/B2/B3(횡단보도) 피처와 합류/분기 노드(A1 nodeType 7) id 를 읽는다.
+
+    결과는 cache 에 pickle 로 저장한다.
+    """
     if cache.exists() and cache.stat().st_mtime >= dump.stat().st_mtime:
         with cache.open("rb") as f:
             return pickle.load(f)
-    feats, skipped = [], Counter()
+    feats, skipped, merge_nodes = [], Counter(), set()
     with gzip.open(dump, "rt", encoding="utf-8", errors="replace") as f:
         for row in iter_rows(f, "HDMAP_INFO"):
             if not (isinstance(row, list) and len(row) == 13):
                 sys.exit(f"{dump}: HDMAP_INFO 덤프 형식이 예상과 다릅니다 (컬럼 목록 없는 INSERT, 13컬럼이어야 함)")
             typ = row[10]
+            if typ == "A1_NODE":
+                attr = json.loads(row[11])
+                if as_int(attr.get("nodeType")) == MERGE_NODE_TYPE:
+                    merge_nodes.add(str(attr.get("id", row[0])))
+                continue
             if typ not in KEEP_TYPES:
                 continue
             attr = json.loads(row[11])
@@ -339,6 +388,8 @@ def load_hdmap(dump, cache):
                 "l": attr.get("l_LinkId", ""), "r": attr.get("r_LinkId", ""), "parts": parts,
                 "road_type": str(attr.get("roadType", "")),
                 "nodes": (attr.get("fromNodeId", ""), attr.get("toNodeId", "")),
+                "lane_no": as_int(attr.get("laneNo")),
+                "link_type": code_str(attr.get("linkType")),
             })
     if not feats:
         sys.exit(f"{dump}: 남은 HD맵 피처가 0개입니다 (건너뜀: {dict(skipped)})")
@@ -347,11 +398,12 @@ def load_hdmap(dump, cache):
          max(p[:, 0].max() for p in ft["parts"]), max(p[:, 1].max() for p in ft["parts"])]
         for ft in feats
     ])
-    hd = {"feats": feats, "bbox": bbox}
+    hd = {"feats": feats, "bbox": bbox, "merge_nodes": merge_nodes}
     cache.parent.mkdir(parents=True, exist_ok=True)
     with cache.open("wb") as f:
         pickle.dump(hd, f, protocol=pickle.HIGHEST_PROTOCOL)
-    print(f"HD맵 피처 {len(feats):,}개 로드 (건너뜀: {dict(skipped)}) → 캐시 {cache}")
+    print(f"HD맵 피처 {len(feats):,}개, 합류/분기 노드 {len(merge_nodes):,}개 로드 "
+          f"(건너뜀: {dict(skipped)}) → 캐시 {cache}")
     return hd
 
 
@@ -413,10 +465,137 @@ def road_half_width(link, lines_by_link):
     return float(np.clip(np.median(d), 1.2, 3.0))
 
 
-def render(cam, hd, w, h, max_range):
-    """카메라 주변 HD맵을 (h,w) 마스크로 그린다.
+def link_line(ft):
+    """링크의 파트들을 이어 붙인 (n,3) 중심선. 꼭짓점 순서 = 주행 방향."""
+    return np.concatenate(ft["parts"])
 
-    반환: (마스크, max_range 안의 링크 점 (n,3), 선택된 피처 수)
+
+def line_len(xyz):
+    return float(np.hypot(*np.diff(xyz[:, :2], axis=0).T).sum())
+
+
+def tail(xyz, m):
+    """선의 끝에서 m(m) 만큼만 남긴다."""
+    rev = xyz[::-1]
+    seg = np.hypot(*np.diff(rev[:, :2], axis=0).T)
+    back = np.concatenate([[0.0], np.cumsum(seg)])  # 끝에서 각 꼭짓점까지 거리
+    i = int(np.searchsorted(back, m))
+    if i >= len(rev):
+        return xyz
+    if i == 0:
+        return xyz[-1:]
+    start = rev[i - 1] + (rev[i] - rev[i - 1]) * ((m - back[i - 1]) / seg[i - 1])
+    return np.vstack([start, rev[:i][::-1]])
+
+
+def road_class(ft, cam, max_range, near=1.0):
+    """링크의 semantic 클래스. 방향은 보이는 구간(카메라 앞 near 이상, max_range 안)의 첫 점과 끝 점 깊이로 정한다."""
+    lane = ft.get("lane_no")
+    if lane is None or not 1 <= lane < MAX_LANE_NO:
+        return ROAD_UNKNOWN
+    pts = densify(link_line(ft))
+    depth = -cam.to_cam(pts)[:, 2]
+    d = depth[(depth >= near) & (np.hypot(pts[:, 0] - cam.x, pts[:, 1] - cam.y) <= max_range)]
+    if len(d) < 2 or d[-1] == d[0]:
+        return ROAD_UNKNOWN
+    return (APPROACH if d[-1] < d[0] else RECEDE)[min(lane, 3) - 1]
+
+
+def signal_wait_lines(links):
+    """교차로(linkType 1) 링크의 fromNode 에서 비교차로 앞 링크를 거슬러 누적 50 m 구간 (mapeye collectApproachChain)."""
+    by_to = defaultdict(list)
+    for ft in links:
+        if ft.get("nodes", ("", ""))[1]:
+            by_to[ft["nodes"][1]].append(ft)
+    out, starts = [], set()
+    for x in links:
+        node = x.get("nodes", ("", ""))[0]
+        if x.get("link_type") != INTERSECTION_LINK_TYPE or not node or node in starts:
+            continue
+        starts.add(node)  # 같은 노드에서 시작하면 체인도 같다
+        acc, visited = 0.0, set()
+        while acc < SIGNAL_BACK_M and node:
+            # ponytail: 갈림길은 첫 후보만 따라간다 (mapeye 와 같음)
+            pred = next((c for c in by_to.get(node, ())
+                         if c.get("link_type") != INTERSECTION_LINK_TYPE and c["id"] not in visited), None)
+            if pred is None:
+                break
+            visited.add(pred["id"])
+            line = link_line(pred)
+            length, rest = line_len(line), SIGNAL_BACK_M - acc
+            out.append(line if length <= rest else tail(line, rest))
+            acc += min(length, rest)
+            node = pred["nodes"][0]
+    return out
+
+
+def _end_vec(ft, outgoing):
+    """노드 접속 방향 단위 벡터: outgoing 이면 처음 두 점, 아니면 마지막 두 점."""
+    line = link_line(ft)
+    if len(line) < 2:
+        return None
+    a, b = (line[0], line[1]) if outgoing else (line[-2], line[-1])
+    v = b[:2] - a[:2]
+    n = float(np.hypot(*v))
+    return v / n if n > 0 else None
+
+
+def _rightmost(cands, ref, outgoing):
+    """cross(진입, 진출) 이 가장 작은 후보 = 가장 오른쪽 (mapeye rightmostByCross)."""
+    best, best_cross = None, np.inf
+    for c in cands:
+        v = _end_vec(c, outgoing)
+        if v is None:
+            continue
+        a, b = (ref, v) if outgoing else (v, ref)
+        cross = a[0] * b[1] - a[1] * b[0]
+        if cross < best_cross:
+            best, best_cross = c, cross
+    return best
+
+
+def merge_diverge_links(links, merge_nodes):
+    """합류/분기 노드(nodeType 7)의 가장 오른쪽 링크 + 체인 (mapeye MergeDivergeLaneService). 반환 {MERGE: [...], DIVERGE: [...]}."""
+    def valid(ft):
+        return ft.get("lane_no") is not None and ft["lane_no"] < MAX_LANE_NO
+
+    inc, out = defaultdict(list), defaultdict(list)
+    for ft in links:
+        frm, to = ft.get("nodes", ("", ""))
+        if to:
+            inc[to].append(ft)
+        if frm:
+            out[frm].append(ft)
+    result = {MERGE: [], DIVERGE: []}
+    for node in sorted(set(merge_nodes) & (inc.keys() | out.keys())):
+        for bit, outgoing in ((MERGE, False), (DIVERGE, True)):
+            side, other = (out, inc) if outgoing else (inc, out)
+            cands = [c for c in side.get(node, ()) if valid(c)] if len(side.get(node, ())) >= 2 else []
+            refs = other.get(node, ())
+            ref = _end_vec(refs[0], not outgoing) if len(cands) >= 2 and refs else None
+            cur = _rightmost(cands, ref, outgoing) if ref is not None else None
+            if cur is None:
+                continue
+            result[bit].append(cur)
+            total = line_len(link_line(cur))
+            for _ in range(CHAIN_MAX_HOPS):  # 합류는 이전 링크, 분기는 다음 링크
+                nxt = [c for c in side.get(cur["nodes"][1] if outgoing else cur["nodes"][0], ()) if valid(c)]
+                if len(nxt) == 1:
+                    cur = nxt[0]
+                else:
+                    r = _end_vec(cur, not outgoing) if nxt else None
+                    cur = _rightmost(nxt, r, outgoing) if r is not None else None
+                if cur is None or total + line_len(link_line(cur)) > CHAIN_MAX_M:
+                    break
+                result[bit].append(cur)
+                total += line_len(link_line(cur))
+    return result
+
+
+def render(cam, hd, w, h, max_range):
+    """카메라 주변 HD맵을 (h,w) semantic 마스크와 zone 비트마스크로 그린다.
+
+    반환: (semantic 마스크, zone 비트마스크, max_range 안의 링크 점 (n,3), 선택된 피처 수)
     """
     r = max_range + 100
     bb = hd["bbox"]
@@ -439,14 +618,14 @@ def render(cam, hd, w, h, max_range):
                 lines_by_link[key].extend(densify(p) for p in ft["parts"])
 
     mask = np.zeros((h, w), np.uint8)
-    for ft in links:  # road
-        half = road_half_width(ft, lines_by_link)
+    for ft in links:  # 방향 × 차로 띠
+        half, cls = road_half_width(ft, lines_by_link), road_class(ft, cam, max_range)
         for part in ft["parts"]:
-            draw_strip(mask, cam, part, half, ROAD, max_range, min_px=0)
+            draw_strip(mask, cam, part, half, cls, max_range, min_px=0)
     for ft in marks:  # crosswalk
         for part in ft["parts"]:
             draw_polygon(mask, cam, part, CROSSWALK, max_range)
-    for cls in (LANE, CENTER_LINE, STOP_LINE):  # 뒤에 그린 것이 덮는다
+    for cls in (LANE_MARKING, STOP_LINE):  # 뒤에 그린 것이 덮는다
         for ft in lines:
             if B2_KIND_CLASS.get(ft["kind"]) == cls:
                 for part in ft["parts"]:
@@ -456,7 +635,22 @@ def render(cam, hd, w, h, max_range):
     link_pts = link_pts[np.hypot(link_pts[:, 0] - cam.x, link_pts[:, 1] - cam.y) <= max_range]
     if len(link_pts):
         far_ignore(mask, cam, float(np.median(link_pts[:, 2])), max_range)
-    return mask, link_pts, len(feats)
+
+    zones = np.zeros((h, w), np.uint8)
+
+    def paint(bit, lines, left, right=None):
+        layer = np.zeros((h, w), np.uint8)
+        for line in lines:
+            draw_strip(layer, cam, line, left, 1, max_range, min_px=0, right_w=right)
+        zones[layer > 0] |= bit
+
+    main = [p for ft in links if ft.get("link_type", "") not in REST_LINK_TYPES for p in ft["parts"]]
+    paint(DETECTION_AREA, main, DETECT_LEFT_M, DETECT_RIGHT_M)
+    paint(SIGNAL_WAIT, signal_wait_lines(links), LANE_HALF_M)
+    md = merge_diverge_links(links, hd.get("merge_nodes", ()))
+    for bit in (MERGE, DIVERGE):
+        paint(bit, [p for ft in md[bit] for p in ft["parts"]], LANE_HALF_M)
+    return mask, zones, link_pts, len(feats)
 
 
 # ── 필터와 저장 ───────────────────────────────────────────────────────────
@@ -467,7 +661,7 @@ def split_of(cctv_id):
 
 
 def road_iou(mask, pred_path):
-    """투영 road(1~5)와 예측 road(0 이 아닌 픽셀)의 IoU. 예측 파일이 없으면 nan."""
+    """투영 road(1~10)와 예측 road(0 이 아닌 픽셀)의 IoU. 예측 파일이 없으면 nan."""
     pred = cv2.imread(str(pred_path), cv2.IMREAD_GRAYSCALE)
     if pred is None:
         return float("nan")
@@ -480,7 +674,7 @@ def road_iou(mask, pred_path):
 
 
 def build_one(p, meta_xy, hd, a):
-    """preset 한 행을 처리한다. 반환: (manifest 행, 프레임 원본 바이트, 영상, 마스크)."""
+    """preset 한 행을 처리한다. 반환: (manifest 행, 프레임 원본 바이트, 영상, semantic 마스크, zone 마스크)."""
     stem = re.sub(r"[^A-Za-z0-9._()-]", "_", f"{p['cctvId']}__{p['presetId'] or p['id']}")
     rec = dict.fromkeys(MANIFEST_COLS, "")
     rec.update(cctvId=p["cctvId"], presetId=p["presetId"], stem=stem, split=split_of(p["cctvId"]), ok=0)
@@ -488,18 +682,18 @@ def build_one(p, meta_xy, hd, a):
     need = ("cameraFov", "cameraRotationPitch", "cameraRotationYaw", "calibX", "calibY", "calibZ", "referenceFrame")
     if p["enabled"] != 1 or p["status"] != "CALIBRATED" or any(p[k] is None for k in need):
         rec["reason"] = "not_calibrated"
-        return rec, None, None, None
+        return rec, None, None, None, None
     rec["fov"] = p["cameraFov"]
     raw = base64.b64decode(p["referenceFrame"].split(",", 1)[-1])
     img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
     if img is None:
         rec["reason"] = "bad_frame"
-        return rec, None, None, None
+        return rec, None, None, None, None
 
     reasons = []
     if not 2.0 <= p["cameraFov"] <= 120.0:
         rec["reason"] = "bad_fov"
-        return rec, raw, img, None
+        return rec, raw, img, None, None
     if meta_xy is None or None in meta_xy:
         reasons.append("no_meta_position")
     else:
@@ -514,10 +708,10 @@ def build_one(p, meta_xy, hd, a):
         roll=p["cameraRotationRoll"] or 0, x=p["calibX"], y=p["calibY"], z=p["calibZ"],
         w=p["imageWidth"] or w, h=p["imageHeight"] or h,
     )
-    mask, link_pts, n_feats = render(cam, hd, w, h, a.max_range)
+    mask, zones, link_pts, n_feats = render(cam, hd, w, h, a.max_range)
     rec["n_feats"] = n_feats
-    rec["road_frac"] = round(float(((mask > 0) & (mask != IGNORE)).mean()), 4)
-    rec["lane_px"] = int(np.isin(mask, (LANE, CENTER_LINE)).sum())
+    rec["road_frac"] = round(float(np.isin(mask, ROAD_CLASSES).mean()), 4)
+    rec["lane_px"] = int((mask == LANE_MARKING).sum())
     if len(link_pts):
         rec["cam_height_m"] = round(float(cam.z - np.median(link_pts[:, 2])), 2)
     if rec["road_frac"] < a.min_road_frac:
@@ -540,25 +734,44 @@ def build_one(p, meta_xy, hd, a):
 
     rec["reason"] = ",".join(reasons)
     rec["ok"] = int(not reasons)
-    return rec, raw, img, mask
+    return rec, raw, img, mask, zones
 
 
 _PALETTE = np.zeros((256, 3), np.uint8)  # BGR
-_PALETTE[ROAD] = (128, 128, 128)
-_PALETTE[LANE] = (255, 255, 255)
-_PALETTE[CENTER_LINE] = (0, 200, 255)
+_PALETTE[ROAD_UNKNOWN] = (128, 128, 128)
+_PALETTE[list(APPROACH)] = [(80, 160, 0), (60, 200, 60), (120, 230, 120)]   # 초록 계열
+_PALETTE[list(RECEDE)] = [(160, 80, 0), (200, 120, 40), (230, 170, 100)]    # 파랑 계열
+_PALETTE[LANE_MARKING] = (255, 255, 255)
 _PALETTE[STOP_LINE] = (0, 0, 255)
 _PALETTE[CROSSWALK] = (255, 0, 255)
 _PALETTE[IGNORE] = (80, 0, 0)
+ZONE_BGR = {DETECTION_AREA: (0, 255, 255), SIGNAL_WAIT: (0, 0, 255), MERGE: (255, 128, 0), DIVERGE: (0, 128, 255)}
 
 
-def overlay(img, mask):
-    """검수용: 마스크를 영상 위에 반투명으로 얹는다."""
+def _hex(bgr):
+    return "#{:02x}{:02x}{:02x}".format(*map(int, bgr[::-1]))
+
+
+def classes_info():
+    """classes.json 내용: semantic id/이름/색, zone 비트/이름/색 (색은 #rrggbb)."""
+    return {
+        "semantic": [{"id": i, "name": n, "color": _hex(_PALETTE[i])} for i, n in SEMANTIC_NAMES.items()],
+        "zones": [{"bit": b, "name": n, "color": _hex(ZONE_BGR[b])} for b, n in ZONE_NAMES.items()],
+    }
+
+
+def overlay(img, mask, zones=None):
+    """검수용: semantic 마스크를 영상 위에 반투명으로 얹고, zone 윤곽선을 덧그린다."""
     blend = (0.5 * img + 0.5 * _PALETTE[mask]).astype(np.uint8)
-    return np.where((mask > 0)[..., None], blend, img)
+    out = np.where((mask > 0)[..., None], blend, img)
+    if zones is not None:
+        for bit, color in ZONE_BGR.items():
+            contours, _ = cv2.findContours(((zones & bit) > 0).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(out, contours, -1, color, 2)
+    return out
 
 
-OUT_ITEMS = ("train", "val", "test", "overlays", "manifest.csv")
+OUT_ITEMS = ("train", "val", "test", "overlays", "manifest.csv", "classes.json")
 
 
 def prepare_out(out, overwrite):
@@ -663,12 +876,23 @@ def selfcheck() -> None:
         feat("B3_SURFACEMARK", "5321", "c1", [[996.4, 2040, 0], [1003.6, 2040, 0], [1003.6, 2044, 0], [996.4, 2044, 0]]),
         feat("A2_LINK", "", "FAR", [[5000, 5000, 0], [5000, 5100, 0]]),
     ]
-    hd = {"feats": feats, "bbox": np.array([[*f["parts"][0][:, :2].min(0), *f["parts"][0][:, :2].max(0)] for f in feats])}
-    mask, link_pts, n = render(cam, hd, 720, 480, 100)
+    def mkhd(fs, merge_nodes=()):
+        bbox = np.array([[*f["parts"][0][:, :2].min(0), *f["parts"][0][:, :2].max(0)] for f in fs])
+        return {"feats": fs, "bbox": bbox, "merge_nodes": set(merge_nodes)}
+
+    def at(x, y):
+        u, v = cam.to_px(cam.to_cam(np.array([[x, y, 0.0]])), 720, 480)[0]
+        return int(round(v)), int(round(u))
+
+    hd = mkhd(feats)
+    mask, zones, link_pts, n = render(cam, hd, 720, 480, 100)
     assert n == 7  # FAR 는 선택되지 않음
-    assert set(np.unique(mask).tolist()) == {0, 1, 2, 3, 4, 5, IGNORE}
+    # laneNo 없는 링크 = road_unknown, 501 은 lane_marking 으로 합쳐진다
+    assert set(np.unique(mask).tolist()) == {0, ROAD_UNKNOWN, LANE_MARKING, STOP_LINE, CROSSWALK, IGNORE}
     assert len(link_pts) and np.hypot(link_pts[:, 0] - cam.x, link_pts[:, 1] - cam.y).max() <= 100
-    assert mask[470, 360] == 2 and mask[470, 330] == 1  # 화면 아래 중앙 = 차선, 그 옆 = 도로
+    assert mask[470, 360] == LANE_MARKING and mask[470, 330] == ROAD_UNKNOWN  # 화면 아래 중앙 = 차선, 그 옆 = 도로
+    assert mask[at(996.4, 2060)] == LANE_MARKING  # B2 501(중앙선) → lane_marking
+    assert zones.dtype == np.uint8 and zones.max() <= 15 and (zones & DETECTION_AREA)[470, 360]
 
     # 7) split 은 cctvId 만으로 정해진다
     assert split_of("C-0010-0539E") == split_of("C-0010-0539E")
@@ -683,8 +907,11 @@ def selfcheck() -> None:
               "imageWidth": 720, "imageHeight": 480, "homographyMatrix": None, "cameraFov": 30,
               "cameraRotationPitch": -10, "cameraRotationYaw": 0, "cameraRotationRoll": 0,
               "calibX": 1000, "calibY": 2000, "calibZ": 10, "referenceFrame": frame}
-    rec, raw, img, m = build_one(preset, (1000, 2000), hd, a)
+    rec, raw, img, m, z = build_one(preset, (1000, 2000), hd, a)
     assert rec["ok"] == 1 and rec["reason"] == "" and m.shape == (480, 720) and raw[:2] == b"\xff\xd8", rec
+    assert z.shape == m.shape and z.max() <= 15 and set(np.unique(m).tolist()) <= {*range(11), IGNORE}
+    assert rec["lane_px"] == int((m == LANE_MARKING).sum()) > 0
+    assert overlay(img, m, z).shape == img.shape
     assert abs(rec["cam_height_m"] - 10) < 1e-6
     assert build_one({**preset, "enabled": 0}, (1000, 2000), hd, a)[0]["reason"] == "not_calibrated"
     assert build_one({**preset, "cameraFov": 1.0}, (1000, 2000), hd, a)[0]["reason"] == "bad_fov"
@@ -713,13 +940,98 @@ def selfcheck() -> None:
         feat("B2_SURFACELINEMARK", "503", "t3", [[1002, 2010, 0], [1002, 2200, 0]]),  # 링크 참조 없음
     ]
     thd = {"feats": tfeats, "bbox": np.array([[*f["parts"][0][:, :2].min(0), *f["parts"][0][:, :2].max(0)] for f in tfeats])}
-    with_filter, _, _ = render(cam, thd, 720, 480, 300)
+    with_filter, with_zones, _, _ = render(cam, thd, 720, 480, 300)
     for ft in tfeats:
         ft["road_type"] = "1"
-    without_filter, _, _ = render(cam, thd, 720, 480, 300)
-    for cls in (ROAD, LANE):
+    without_filter, without_zones, _, _ = render(cam, thd, 720, 480, 300)
+    for cls in (ROAD_UNKNOWN, LANE_MARKING):
         assert (with_filter == cls).sum() < (without_filter == cls).sum(), cls  # 옆 굴과 참조 없는 선이 빠짐
-    assert (with_filter == LANE).sum() > 0 and with_filter[470, 360] == LANE  # 자기 굴 차선은 남음
+    assert (with_filter == LANE_MARKING).sum() > 0 and with_filter[470, 360] == LANE_MARKING  # 자기 굴 차선은 남음
+    # zone 에도 자기 굴 필터가 걸린다
+    assert 0 < (with_zones & DETECTION_AREA).sum() < (without_zones & DETECTION_AREA).sum()
+    assert not (with_zones & DETECTION_AREA)[at(1030, 2120)] and (without_zones & DETECTION_AREA)[at(1030, 2120)]
+
+    # 10) 방향 × 차로: 꼭짓점 순서대로 카메라 깊이가 줄면 approach, 늘면 recede
+    def link(fid, pts, lane_no=None, link_type="6", nodes=("", "")):
+        return {**feat("A2_LINK", "", fid, pts), "lane_no": lane_no, "link_type": link_type, "nodes": nodes}
+
+    toward = [[1001.8, 2200, 0], [1001.8, 2010, 0]]  # 북 → 남: 카메라로 다가옴
+    away = [[998.2, 2010, 0], [998.2, 2200, 0]]      # 남 → 북: 멀어짐
+    expect = {1: 0, 2: 1, 3: 2, 4: 2}  # laneNo → lane1 / lane2 / lane3plus / lane3plus
+    for lane_no, k in expect.items():
+        assert road_class(link("a", toward, lane_no), cam, 300) == APPROACH[k], lane_no
+        assert road_class(link("r", away, lane_no), cam, 300) == RECEDE[k], lane_no
+    for lane_no in (91, None):
+        assert road_class(link("a", toward, lane_no), cam, 300) == ROAD_UNKNOWN, lane_no
+    behind = [[1000, 1990, 0], [1000, 1900, 0]]
+    assert road_class(link("b", behind, 1), cam, 300) == ROAD_UNKNOWN  # 보이는 점 < 2
+    dmask, _, _, _ = render(cam, mkhd([link("A", toward, 1), link("R", away, 2)]), 720, 480, 300)
+    assert dmask[at(1001.8, 2060)] == APPROACH[0] and dmask[at(998.2, 2060)] == RECEDE[1]
+
+    # 11) detection_area: 진행방향 왼쪽 3.25 m, 오른쪽 5.25 m. linkType 7~12 는 빠진다
+    det = render(cam, mkhd([link("M", [[1000, 2010, 0], [1000, 2200, 0]], 1),
+                            link("REST", [[1030, 2010, 0], [1030, 2200, 0]], 1, link_type="8")]), 720, 480, 300)[1]
+    bit = det & DETECTION_AREA
+    assert bit[at(1000 - 3.0, 2060)] and not bit[at(1000 - 3.6, 2060)]  # 북행 링크의 왼쪽 = 서쪽
+    assert bit[at(1000 + 5.0, 2060)] and not bit[at(1000 + 5.6, 2060)]
+    assert not bit[at(1030, 2120)] and not bit[at(1030, 2150)]  # 휴게소 링크
+    assert set(np.unique(det).tolist()) <= {0, DETECTION_AREA}
+
+    # 12) signal_wait: 교차로(linkType 1) 앞 접근 링크의 교차로 쪽 50 m 만
+    sw = render(cam, mkhd([link("P", [[1000, 2030, 0], [1000, 2110, 0]], 1, nodes=("a", "b")),  # 80 m
+                           link("X", [[1000, 2110, 0], [1000, 2130, 0]], 1, link_type="1", nodes=("b", "c"))]),
+                720, 480, 300)[1] & SIGNAL_WAIT
+    assert sw[at(1000, 2065)] and sw[at(1000, 2105)]
+    assert not sw[at(1000, 2050)] and not sw[at(1000, 2040)] and not sw[at(1000, 2122)]
+
+    # 13) merge/diverge: 본선은 칠하지 않고 가장 오른쪽(램프) 링크만
+    mz = render(cam, mkhd([
+        link("MAIN", [[1000, 2030, 0], [1000, 2100, 0]], 1, nodes=("m0", "M")),
+        link("RAMP", [[1015, 2040, 0], [1000, 2100, 0]], 2, nodes=("r0", "M")),
+        link("R91", [[1030, 2050, 0], [1000, 2100, 0]], 91, nodes=("q0", "M")),  # laneNo ≥ 90 은 후보 아님
+        link("OUT", [[1000, 2100, 0], [1000, 2180, 0]], 1, nodes=("M", "o1")),
+    ], merge_nodes={"M"}), 720, 480, 300)[1]
+    assert mz[at(1006.25, 2075)] & MERGE and not mz[at(1000, 2050)] & MERGE
+    assert not mz[at(1015, 2075)] & MERGE and not mz[at(1000, 2150)] & MERGE
+    assert not (mz & DIVERGE).any()
+    dz = render(cam, mkhd([
+        link("IN", [[1000, 2030, 0], [1000, 2100, 0]], 1, nodes=("i0", "D")),
+        link("MAIN", [[1000, 2100, 0], [1000, 2180, 0]], 1, nodes=("D", "d1")),
+        link("RAMP", [[1000, 2100, 0], [1015, 2160, 0]], 2, nodes=("D", "d2")),
+    ], merge_nodes={"D"}), 720, 480, 300)[1]
+    assert dz[at(1007.5, 2130)] & DIVERGE and not dz[at(1000, 2150)] & DIVERGE and not dz[at(1000, 2050)] & DIVERGE
+    assert not (dz & MERGE).any()
+    single = [link("IN", [[1000, 2030, 0], [1000, 2100, 0]], 1, nodes=("i0", "D")),
+              link("RAMP", [[1000, 2100, 0], [1015, 2160, 0]], 2, nodes=("D", "d2"))]
+    assert render(cam, mkhd(single, merge_nodes={"D"}), 720, 480, 300)[1].max() == DETECTION_AREA  # 나가는 링크 1개 → 없음
+
+    # 14) classes.json
+    info = json.loads(json.dumps(classes_info()))
+    assert [c["id"] for c in info["semantic"]] == [*range(11), IGNORE]
+    assert [z["bit"] for z in info["zones"]] == [1, 2, 4, 8]
+
+    # 15) load_hdmap: laneNo/linkType, A1 nodeType 7 노드
+    def dump_row(rid, typ, attr, blob=b"", zs="[]"):
+        vals = [str(rid), "''", "''", "0x" + blob.hex(), f"'{zs}'", *["''"] * 5, f"'{typ}'",
+                "'" + json.dumps(attr).replace("'", "\\'") + "'", "''"]
+        return "(" + ",".join(vals) + ")"
+
+    geom = b"\0\0\0\0" + ls
+    rows = [
+        dump_row(1, "A2_LINK", {"id": "LA", "laneNo": "2", "linkType": "6.0", "fromNodeId": "n1", "toNodeId": "N7"}, geom, "[0,0]"),
+        dump_row(2, "A2_LINK", {"id": "LB", "laneNo": "", "linkType": 1}, geom, "[0,0]"),
+        dump_row(3, "A1_NODE", {"id": "N7", "nodeType": "7"}),
+        dump_row(4, "A1_NODE", {"id": "N1", "nodeType": "1"}),
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        dump = Path(tmp) / "h.sql.gz"
+        with gzip.open(dump, "wt", encoding="utf-8") as f:
+            f.write("INSERT INTO `HDMAP_INFO` VALUES " + ",".join(rows) + ";\n")
+        loaded = load_hdmap(dump, Path(tmp) / "c.pkl")
+    by_id = {ft["id"]: ft for ft in loaded["feats"]}
+    assert loaded["merge_nodes"] == {"N7"}, loaded["merge_nodes"]
+    assert (by_id["LA"]["lane_no"], by_id["LA"]["link_type"]) == (2, "6")
+    assert (by_id["LB"]["lane_no"], by_id["LB"]["link_type"]) == (None, "1")
 
     print("selfcheck OK")
 
@@ -729,7 +1041,7 @@ def main() -> None:
     ap.add_argument("--selfcheck", action="store_true", help="내장 점검만 실행")
     ap.add_argument("--db-dump", nargs="+", type=Path, help="본부별 mapeye-db-*.tgz (여러 개 가능)")
     ap.add_argument("--hdmap-dump", type=Path, help="HDMAP_INFO.sql.gz")
-    ap.add_argument("--out", type=Path, help="출력 폴더 (예: data/hdmap_proj_v1)")
+    ap.add_argument("--out", type=Path, help="출력 폴더 (예: data/hdmap_proj_v2)")
     ap.add_argument("--limit", type=int, default=0, help="캘리브된 preset 중 앞의 N개만 처리 (파일럿용)")
     ap.add_argument("--overwrite", action="store_true", help="출력 폴더의 이전 산출물을 지우고 다시 만든다")
     ap.add_argument("--road-pred-dir", type=Path, help="<stem>.png road 예측 마스크 폴더 (있으면 IoU 필터 적용)")
@@ -750,7 +1062,8 @@ def main() -> None:
 
     prepare_out(a.out, a.overwrite)
     # 캐시 이름에 덤프 크기를 넣는다: 다른 HD맵 덤프(예: 국도)를 주면 캐시가 따로 생긴다.
-    hd = load_hdmap(a.hdmap_dump, a.out.parent / f"hdmap_cache_v2_{a.hdmap_dump.stat().st_size}.pkl")
+    hd = load_hdmap(a.hdmap_dump, a.out.parent / f"hdmap_cache_v3_{a.hdmap_dump.stat().st_size}.pkl")
+    (a.out / "classes.json").write_text(json.dumps(classes_info(), ensure_ascii=False, indent=2), encoding="utf-8")
 
     jobs, seen = [], set()
     for dump in a.db_dump:
@@ -770,19 +1083,20 @@ def main() -> None:
         writer = csv.DictWriter(f, fieldnames=MANIFEST_COLS)
         writer.writeheader()
         for i, (region, meta_xy, p) in enumerate(jobs, 1):
-            rec, raw, img, mask = build_one(p, meta_xy, hd, a)
+            rec, raw, img, mask, zones = build_one(p, meta_xy, hd, a)
             rec["region"] = region
             writer.writerow(rec)
             reasons[rec["reason"] or "ok"] += 1
             if mask is not None:
                 verdict = "pass" if rec["ok"] else "fail"
-                jpg = cv2.imencode(".jpg", overlay(img, mask))[1].tobytes()
+                jpg = cv2.imencode(".jpg", overlay(img, mask, zones))[1].tobytes()
                 write_bytes(a.out / "overlays" / verdict / f"{rec['stem']}.jpg", jpg)
             if rec["ok"]:
                 split = a.out / rec["split"]
                 frame = raw if raw[:2] == b"\xff\xd8" else cv2.imencode(".jpg", img)[1].tobytes()
                 write_bytes(split / "images" / f"{rec['stem']}.jpg", frame)
                 write_bytes(split / "masks" / f"{rec['stem']}.png", cv2.imencode(".png", mask)[1].tobytes())
+                write_bytes(split / "zones" / f"{rec['stem']}.png", cv2.imencode(".png", zones)[1].tobytes())
             if i % 50 == 0:
                 print(f"  {i}/{len(jobs)}")
 
