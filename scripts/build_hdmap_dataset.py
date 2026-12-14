@@ -823,13 +823,9 @@ def build_one(p, meta_xy, hd, a, lines_out=None):
     if not 2.0 <= p["cameraFov"] <= 120.0:
         rec["reason"] = "bad_fov"
         return rec, raw, img, None, None
-    if meta_xy is None or None in meta_xy:
-        reasons.append("no_meta_position")
-    else:
-        dist = float(np.hypot(p["calibX"] - meta_xy[0], p["calibY"] - meta_xy[1]))
-        rec["cam_dist_m"] = round(dist, 1)
-        if dist > a.max_cam_dist:
-            reasons.append("borrowed_calib")
+    # CCTV_META 위치와 calibX/Y 의 거리는 참고용으로만 남긴다. 탈락 사유가 아니다 (calibX/Y 가 맞는 값)
+    if meta_xy is not None and None not in meta_xy:
+        rec["cam_dist_m"] = round(float(np.hypot(p["calibX"] - meta_xy[0], p["calibY"] - meta_xy[1])), 1)
 
     h, w = img.shape[:2]
     cam = Camera(
@@ -900,7 +896,8 @@ def overlay(img, mask, zones=None):
     return out
 
 
-OUT_ITEMS = ("train", "val", "test", "overlays", "manifest.csv", "classes.json", "cvat", "cvat_imported.txt")
+OUT_ITEMS = ("train", "val", "test", "rejected", "overlays", "manifest.csv", "classes.json", "cvat",
+             "cvat_imported.txt", "cvat_moved.csv")
 
 
 def prepare_out(out, overwrite):
@@ -916,6 +913,35 @@ def prepare_out(out, overwrite):
 def write_bytes(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
+
+
+def save_one(out, rec, region, raw, img, mask, zones, lines, info, cvat):
+    """preset 한 장의 산출물을 쓴다. 통과분은 <split>/ 와 cvat/<region>/, 투영은 됐지만 탈락한 것은
+    rejected/ 와 cvat/<region>_fail/ (CVAT 에서 include 태그를 붙여야 학습셋에 들어간다). mask 가 없으면 안 쓴다.
+    cvat: 패키지 이름 → (images.zip, [(name, w, h, shapes)]). 다 쓴 뒤 write_cvat 으로 닫는다."""
+    if mask is None:
+        return
+    verdict = "pass" if rec["ok"] else "fail"
+    jpg = cv2.imencode(".jpg", overlay(img, mask, zones))[1].tobytes()
+    write_bytes(out / "overlays" / verdict / f"{rec['stem']}.jpg", jpg)
+    base, pkg = (out / rec["split"], region) if rec["ok"] else (out / hdmap_cvat.REJECTED, f"{region}_fail")
+    frame = raw if raw[:2] == b"\xff\xd8" else cv2.imencode(".jpg", img)[1].tobytes()
+    write_bytes(base / "images" / f"{rec['stem']}.jpg", frame)
+    write_bytes(base / "masks" / f"{rec['stem']}.png", cv2.imencode(".png", mask)[1].tobytes())
+    write_bytes(base / "zones" / f"{rec['stem']}.png", cv2.imencode(".png", zones)[1].tobytes())
+    if pkg not in cvat:
+        (out / "cvat" / pkg).mkdir(parents=True, exist_ok=True)
+        cvat[pkg] = (zipfile.ZipFile(out / "cvat" / pkg / "images.zip", "w"), [])
+    name = f"{rec['stem']}.jpg"
+    cvat[pkg][0].writestr(name, frame)  # jpg 는 이미 압축돼 있어 ZIP_STORED
+    cvat[pkg][1].append((name, mask.shape[1], mask.shape[0], hdmap_cvat.mask_shapes(mask, zones, lines, info)))
+
+
+def write_cvat(out, cvat):
+    for pkg, (zf, items) in cvat.items():
+        zf.close()
+        hdmap_cvat.write_xml(out / "cvat" / pkg / "annotations.xml", items)
+        print(f"CVAT {pkg}: {len(items)}장, 도형 {sum(len(it[3]) for it in items):,}개")
 
 
 
@@ -1038,7 +1064,7 @@ def selfcheck() -> None:
     assert {split_of(str(i)) for i in range(200)} == {"train", "val", "test"}
 
     # 8) build_one: 필터 사유
-    a = argparse.Namespace(max_range=100.0, max_cam_dist=100.0, max_h_err=5.0, min_road_frac=0.03,
+    a = argparse.Namespace(max_range=100.0, max_h_err=5.0, min_road_frac=0.03,
                            min_road_iou=0.5, road_pred_dir=None)
     ok, buf = cv2.imencode(".jpg", np.full((480, 720, 3), 90, np.uint8))
     frame = "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode()
@@ -1054,8 +1080,11 @@ def selfcheck() -> None:
     assert abs(rec["cam_height_m"] - 10) < 1e-6
     assert build_one({**preset, "enabled": 0}, (1000, 2000), hd, a)[0]["reason"] == "not_calibrated"
     assert build_one({**preset, "cameraFov": 1.0}, (1000, 2000), hd, a)[0]["reason"] == "bad_fov"
-    assert build_one(preset, None, hd, a)[0]["reason"] == "no_meta_position"
-    assert build_one(preset, (1000, 2500), hd, a)[0]["reason"] == "borrowed_calib"
+    # 메타 위치가 없거나 calibX/Y 와 멀어도 탈락이 아니다. 거리는 cam_dist_m 에 참고용으로 남는다
+    nometa = build_one(preset, None, hd, a)[0]
+    assert nometa["ok"] == 1 and nometa["reason"] == "" and nometa["cam_dist_m"] == "", nometa
+    distant = build_one(preset, (1000, 2500), hd, a)[0]
+    assert distant["ok"] == 1 and distant["reason"] == "" and distant["cam_dist_m"] == 500.0, distant
     far = build_one({**preset, "calibX": 9000, "calibY": 9000}, (9000, 9000), hd, a)[0]
     assert far["ok"] == 0 and "no_road" in far["reason"]
 
@@ -1343,6 +1372,30 @@ def selfcheck() -> None:
         prepare_out(Path(tmp), overwrite=True)
         assert not (Path(tmp) / "cvat_imported.txt").exists()
 
+    # 21) (a) 탈락했지만 mask 가 있는 이미지는 rejected/ 와 cvat/<region>_fail 로, 통과분과 섞이지 않는다.
+    #     mask 가 없는 탈락은 아무것도 쓰지 않는다. --overwrite 는 rejected/, cvat_moved.csv 도 지운다
+    with tempfile.TemporaryDirectory() as tmp:
+        out, cv = Path(tmp), {}
+        jraw = cv2.imencode(".jpg", np.full((480, 720, 3), 90, np.uint8))[1].tobytes()
+        jimg = cv2.imdecode(np.frombuffer(jraw, np.uint8), cv2.IMREAD_COLOR)
+        for stem, split, ok_, m_ in (("P", "train", 1, rmask), ("F", "val", 0, rmask), ("N", "test", 0, None)):
+            save_one(out, {"stem": stem, "split": split, "ok": ok_}, "R", jraw, jimg, m_,
+                     None if m_ is None else rzones, lines, info, cv)
+        write_cvat(out, cv)
+        assert sorted(p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file()) == [
+            "cvat/R/annotations.xml", "cvat/R/images.zip", "cvat/R_fail/annotations.xml", "cvat/R_fail/images.zip",
+            "overlays/fail/F.jpg", "overlays/pass/P.jpg",
+            "rejected/images/F.jpg", "rejected/masks/F.png", "rejected/zones/F.png",
+            "train/images/P.jpg", "train/masks/P.png", "train/zones/P.png"]
+        for pkg, stem in (("R", "P"), ("R_fail", "F")):
+            assert zipfile.ZipFile(out / "cvat" / pkg / "images.zip").namelist() == [f"{stem}.jpg"]
+            (item,) = hdmap_cvat.read_xml(out / "cvat" / pkg / "annotations.xml")
+            assert item[0] == f"{stem}.jpg" and item[3] and all(s[1] != "tag" for s in item[3])  # 태그 없이 내보냄
+        assert (cv2.imread(str(out / "rejected" / "masks" / "F.png"), cv2.IMREAD_GRAYSCALE) == rmask).all()
+        (out / "cvat_moved.csv").write_text("stem,from,to\n")
+        prepare_out(out, overwrite=True)
+        assert not any(out.iterdir())
+
     hdmap_cvat.selfcheck(classes_info(), overlay)
     print("selfcheck OK")
 
@@ -1359,7 +1412,6 @@ def main() -> None:
     ap.add_argument("--overwrite", action="store_true", help="출력 폴더의 이전 산출물을 지우고 다시 만든다")
     ap.add_argument("--road-pred-dir", type=Path, help="<stem>.png road 예측 마스크 폴더 (있으면 IoU 필터 적용)")
     ap.add_argument("--max-range", type=float, default=300.0, help="카메라에서 이 거리(m) 밖은 그리지 않고 ignore")
-    ap.add_argument("--max-cam-dist", type=float, default=100.0, help="CCTV 위치와 calibX/Y 의 허용 거리(m)")
     ap.add_argument("--max-h-err", type=float, default=5.0, help="자세와 homography 의 허용 차이(px)")
     ap.add_argument("--min-road-frac", type=float, default=0.03, help="화면에서 도로 계열이 차지해야 하는 최소 비율")
     ap.add_argument("--min-road-iou", type=float, default=0.5, help="--road-pred-dir 사용 시 최소 IoU")
@@ -1386,7 +1438,7 @@ def main() -> None:
     (a.out / "classes.json").write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
     write_bytes(a.out / "cvat" / "labels.json",
                 json.dumps(hdmap_cvat.labels_spec(info), ensure_ascii=False, indent=2).encode())
-    cvat = {}  # region → (images.zip, [(name, w, h, shapes)])
+    cvat = {}  # 패키지(region, region_fail) → (images.zip, [(name, w, h, shapes)])
 
     jobs, seen = [], set()
     for dump in a.db_dump:
@@ -1411,30 +1463,11 @@ def main() -> None:
             rec["region"] = region
             writer.writerow(rec)
             reasons[rec["reason"] or "ok"] += 1
-            if mask is not None:
-                verdict = "pass" if rec["ok"] else "fail"
-                jpg = cv2.imencode(".jpg", overlay(img, mask, zones))[1].tobytes()
-                write_bytes(a.out / "overlays" / verdict / f"{rec['stem']}.jpg", jpg)
-            if rec["ok"]:
-                split = a.out / rec["split"]
-                frame = raw if raw[:2] == b"\xff\xd8" else cv2.imencode(".jpg", img)[1].tobytes()
-                write_bytes(split / "images" / f"{rec['stem']}.jpg", frame)
-                write_bytes(split / "masks" / f"{rec['stem']}.png", cv2.imencode(".png", mask)[1].tobytes())
-                write_bytes(split / "zones" / f"{rec['stem']}.png", cv2.imencode(".png", zones)[1].tobytes())
-                if region not in cvat:
-                    (a.out / "cvat" / region).mkdir(parents=True, exist_ok=True)
-                    cvat[region] = (zipfile.ZipFile(a.out / "cvat" / region / "images.zip", "w"), [])
-                name = f"{rec['stem']}.jpg"
-                cvat[region][0].writestr(name, frame)  # jpg 는 이미 압축돼 있어 ZIP_STORED
-                cvat[region][1].append((name, mask.shape[1], mask.shape[0],
-                                        hdmap_cvat.mask_shapes(mask, zones, lines, info)))
+            save_one(a.out, rec, region, raw, img, mask, zones, lines, info, cvat)
             if i % 50 == 0:
                 print(f"  {i}/{len(jobs)}")
 
-    for region, (zf, items) in cvat.items():
-        zf.close()
-        hdmap_cvat.write_xml(a.out / "cvat" / region / "annotations.xml", items)
-        print(f"CVAT {region}: {len(items)}장, 도형 {sum(len(it[3]) for it in items):,}개")
+    write_cvat(a.out, cvat)
     print(f"처리 {len(jobs)}건, 통과 {reasons['ok']}건 → {a.out}")
     for reason, count in reasons.most_common():
         print(f"  {reason}: {count}")

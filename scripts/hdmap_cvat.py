@@ -6,7 +6,9 @@
 """
 from __future__ import annotations
 
+import csv
 import io
+import shutil
 import tempfile
 import zipfile
 from collections import Counter
@@ -21,6 +23,9 @@ MIN_AREA_PX = 20   # 이보다 작은 polygon 조각은 버린다
 LINE_PX = {"lane_marking": 2, "stop_line": 3}  # polyline 이름 → 가져올 때 두께(px)
 LINE_FILL_PX = 15  # 면 윤곽을 딸 때 선 밑으로 면을 넓히는 커널 크기
 SPLITS = ("train", "val", "test")
+REJECTED = "rejected"  # 자동 탈락했지만 투영은 된 이미지. 학습 split 이 아니다
+FILES = (("images", ".jpg"), ("masks", ".png"), ("zones", ".png"))  # 이미지 한 장의 세 파일
+TAGS = {"include": "#33cc33", "exclude": "#cc3333"}  # 이미지 태그: 학습셋 포함/제외를 CVAT 에서 정한다
 
 
 def z_order(name, classes):
@@ -39,7 +44,8 @@ def labels_spec(classes):
     sem = [(c["name"], c["color"]) for c in classes["semantic"] if c["name"] != "background"]
     zon = [(z["name"], z["color"]) for z in classes["zones"]]
     return [{"name": n, "color": col, "type": "polyline" if n in LINE_PX else "polygon", "attributes": []}
-            for n, col in sem + zon]
+            for n, col in sem + zon] + [{"name": n, "color": col, "type": "tag", "attributes": []}
+                                         for n, col in TAGS.items()]
 
 
 CUT_PX = 2  # 구멍을 바깥으로 여는 절개선 폭
@@ -151,19 +157,24 @@ def mask_shapes(semantic, zones, lines, classes):
 
 
 def write_xml(path, items):
-    """items: [(image name, w, h, shapes)] → CVAT for images 1.1 XML (이미지는 name 으로 매칭)."""
+    """items: [(image name, w, h, shapes)] → CVAT for images 1.1 XML (이미지는 name 으로 매칭).
+    kind 가 "tag" 인 항목은 <tag label=.../> 로 쓴다 (빌드할 때는 태그를 붙이지 않는다)."""
     root = ET.Element("annotations")
     ET.SubElement(root, "version").text = "1.1"
     for i, (name, w, h, shapes) in enumerate(items):
         im = ET.SubElement(root, "image", id=str(i), name=name, width=str(w), height=str(h))
         for label, kind, pts, z in shapes:
+            if kind == "tag":
+                ET.SubElement(im, "tag", label=label, source="manual")
+                continue
             ET.SubElement(im, kind, label=label, occluded="0", source="manual", z_order=str(z),
                           points=";".join(f"{x:.2f},{y:.2f}" for x, y in pts))
     ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
 
 
 def read_xml(src):
-    """annotations.xml 또는 CVAT export zip → [(image name, w, h, shapes)]. 모든 도형을 담는다 (_shape_data)."""
+    """annotations.xml 또는 CVAT export zip → [(image name, w, h, shapes)]. 모든 도형을 담는다 (_shape_data).
+    이미지 태그는 (label, "tag", None, z) 로 shapes 에 들어간다."""
     src = Path(src)
     if zipfile.is_zipfile(src):
         with zipfile.ZipFile(src) as zf:
@@ -195,6 +206,8 @@ def rasterize(shapes, w, h, classes):
     zone_bit = {z["name"]: z["bit"] for z in classes["zones"]}
     semantic, zones, skipped = np.zeros((h, w), np.uint8), np.zeros((h, w), np.uint8), Counter()
     for label, kind, pts, _ in sorted(shapes, key=lambda s: (s[0] == "ignore", s[3])):
+        if kind == "tag" and label in TAGS:
+            continue  # 이미지 태그는 그리지 않는다 (import_cvat 이 포함/제외에 쓴다)
         if kind == "mask" and (label in zone_bit or label in sem_id and label != "background"):
             left, top, crop = pts
             layer = np.zeros((h, w), bool)
@@ -233,36 +246,83 @@ def _imwrite(path, arr):
 
 
 def import_cvat(src, out, classes, overlay):
-    """검수한 XML/zip 의 이미지만 out/<split>/masks, zones 와 out/overlays/pass 를 다시 쓴다. 반환: 다시 쓴 장 수.
+    """검수한 XML/zip 의 이미지만 masks, zones 와 overlays 를 다시 쓴다. 반환: 다시 쓴 장 수.
 
+    이미지는 out/<split> 와 out/rejected 에서 찾는다. 태그 규칙:
+      exclude → split 에 있던 이미지는 rejected 로 옮긴다. include → rejected 에 있던 이미지는
+      manifest.csv 의 split 으로 옮긴다. 태그 없음 → 있던 자리에 반영. 두 태그가 함께 있으면 건너뛴다.
     지원하지 않는 도형이나 모르는 라벨이 하나라도 든 이미지는 아무것도 쓰지 않고 건너뛴다 (끝에 이름·사유 출력).
-    도형이 없는 이미지는 빈 마스크로 반영한다. 세 파일을 다 쓴 이미지만 cvat_imported.txt 에 남긴다.
+    도형이 없는 이미지는 빈 마스크로 반영한다. 세 파일을 다 쓴 이미지만 cvat_imported.txt 에 남기고,
+    옮긴 이미지는 cvat_moved.csv(stem,from,to) 에 누적한다. manifest.csv 는 고쳐 쓰지 않는다.
     """
-    out, done, missing, rejected = Path(out), [], [], []
+    out, done, missing, rejected, conflict, moved = Path(out), [], [], [], [], []
     log = out / "cvat_imported.txt"  # 검수 반영한 이미지 기록
+    split_of = {}
+    if (out / "manifest.csv").exists():
+        with (out / "manifest.csv").open(newline="", encoding="utf-8") as f:
+            split_of = {r["stem"]: r["split"] for r in csv.DictReader(f)}
     try:
         for name, w, h, shapes in read_xml(src):
             stem = Path(name).stem
-            split = next((s for s in SPLITS if (out / s / "images" / f"{stem}.jpg").exists()), None)
-            img = cv2.imread(str(out / split / "images" / f"{stem}.jpg")) if split else None
+            loc = next((d for d in (*SPLITS, REJECTED) if (out / d / "images" / f"{stem}.jpg").exists()), None)
+            img = cv2.imread(str(out / loc / "images" / f"{stem}.jpg")) if loc else None
             if img is None or img.shape[:2] != (h, w):
                 missing.append(name)
+                continue
+            tags = {s[0] for s in shapes if s[1] == "tag"}
+            if TAGS.keys() <= tags:
+                conflict.append(name)
                 continue
             semantic, zones, sk = rasterize(shapes, w, h, classes)
             if sk:
                 rejected.append((name, dict(sk)))
                 continue
-            _imwrite(out / split / "masks" / f"{stem}.png", semantic)
-            _imwrite(out / split / "zones" / f"{stem}.png", zones)
-            _imwrite(out / "overlays" / "pass" / f"{stem}.jpg", overlay(img, semantic, zones))
+            dest = loc
+            if "exclude" in tags:
+                dest = REJECTED
+            elif "include" in tags and loc == REJECTED:
+                dest = split_of.get(stem)
+                if dest not in SPLITS:
+                    missing.append(f"{name}(manifest split 없음)")
+                    continue
+            new = [out / dest / sub / f"{stem}{ext}" for sub, ext in FILES]
+            verdict = "fail" if dest == REJECTED else "pass"
+            try:
+                if dest != loc:
+                    new[0].parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(out / loc / "images" / f"{stem}.jpg", new[0])
+                _imwrite(new[1], semantic)
+                _imwrite(new[2], zones)
+                _imwrite(out / "overlays" / verdict / f"{stem}.jpg", overlay(img, semantic, zones))
+            except Exception:
+                if dest != loc:  # 옮기다 실패하면 새 자리에 쓴 것을 지워 원래 자리만 남긴다
+                    for path in new:
+                        path.unlink(missing_ok=True)
+                raise
+            if dest != loc:
+                for sub, ext in FILES:
+                    (out / loc / sub / f"{stem}{ext}").unlink(missing_ok=True)
+                (out / "overlays" / ("pass" if verdict == "fail" else "fail") / f"{stem}.jpg").unlink(missing_ok=True)
+                moved.append((stem, loc, dest))
             done.append(stem)
     finally:  # 중간에 예외가 나도 끝까지 쓴 이미지는 기록한다
         if done:
             old = log.read_text().split() if log.exists() else []
             log.write_text("".join(f"{s}\n" for s in sorted(set(old) | set(done))))
+        if moved:
+            mlog = out / "cvat_moved.csv"
+            head = not mlog.exists()
+            with mlog.open("a", newline="", encoding="utf-8") as f:
+                cw = csv.writer(f)
+                if head:
+                    cw.writerow(("stem", "from", "to"))
+                cw.writerows(moved)
     n = len(done)
     print(f"CVAT {n}장 반영 → {out}"
           + (f", 데이터셋에 없거나 크기가 다른 이미지 {len(missing)}장: {missing[:5]}" if missing else ""))
+    print(f"포함 {sum(t != REJECTED for _, _, t in moved)}장, 제외 {sum(t == REJECTED for _, _, t in moved)}장")
+    if conflict:
+        print(f"건너뜀 {len(conflict)}장 (include 와 exclude 태그가 함께 있음). 기존 파일은 그대로: {conflict}")
     if rejected:
         print(f"건너뜀 {len(rejected)}장 (지원하지 않는 도형 또는 모르는 라벨, 종류:라벨 → 개수). 기존 파일은 그대로:")
         for name, why in rejected:
@@ -301,7 +361,9 @@ def selfcheck(classes, overlay) -> None:
     shapes = mask_shapes(sem, zones, lines, classes)
     spec = labels_spec(classes)
     spec_type = {s["name"]: s["type"] for s in spec}
-    assert set(spec_type) == {c["name"] for c in classes["semantic"] if c["name"] != "background"} | set(zone_bit)
+    assert set(spec_type) == ({c["name"] for c in classes["semantic"] if c["name"] != "background"}
+                              | set(zone_bit) | set(TAGS))
+    assert spec_type["include"] == spec_type["exclude"] == "tag"  # (f) tag 타입 라벨 2개
     assert spec_type["lane_marking"] == spec_type["stop_line"] == "polyline" and spec_type["ignore"] == "polygon"
     assert all(s["color"].startswith("#") and len(s["color"]) == 7 and s["attributes"] == [] for s in spec)
     labels = {s[0] for s in shapes}
@@ -421,6 +483,64 @@ def selfcheck(classes, overlay) -> None:
         except OSError:
             pass
         assert (ds / "cvat_imported.txt").read_text().split() == ["zz"]
+
+        # (f) 태그는 write_xml → read_xml 왕복에서 보존되고, 그리지 않으며 건너뛸 사유도 아니다
+        tagged = shapes + [("include", "tag", None, 0)]
+        write_xml(tmp / "tag.xml", [("t.jpg", w, h, tagged)])
+        assert [el.get("label") for el in ET.parse(tmp / "tag.xml").getroot().find("image").iter("tag")] == ["include"]
+        titems = read_xml(tmp / "tag.xml")[0][3]
+        assert [s[:2] for s in titems] == [s[:2] for s in tagged]
+        tsem, tzones, tsk = rasterize(titems, w, h, classes)
+        assert not tsk and (tsem == sem2).all() and (tzones == zones2).all()
+        assert rasterize([("bogus", "tag", None, 0)], w, h, classes)[2] == Counter({"tag:bogus": 1})
+
+        # (b)~(e) 태그에 따른 split ↔ rejected 이동
+        d2 = tmp / "ds2"
+        place = {"r": REJECTED, "e": "val", "k": REJECTED, "c": REJECTED}
+        for stem, where in place.items():
+            for sub in ("images", "masks", "zones"):
+                (d2 / where / sub).mkdir(parents=True, exist_ok=True)
+            cv2.imwrite(str(d2 / where / "images" / f"{stem}.jpg"), np.full((h, w, 3), 90, np.uint8))
+            cv2.imwrite(str(d2 / where / "masks" / f"{stem}.png"), np.zeros((h, w), np.uint8))
+            cv2.imwrite(str(d2 / where / "zones" / f"{stem}.png"), np.zeros((h, w), np.uint8))
+        for verdict, stem in (("fail", "r"), ("pass", "e")):
+            (d2 / "overlays" / verdict).mkdir(parents=True, exist_ok=True)
+            (d2 / "overlays" / verdict / f"{stem}.jpg").write_bytes(b"old")
+        (d2 / "manifest.csv").write_text("stem,split,ok\nr,train,0\ne,val,1\nk,test,0\nc,train,0\n")
+        c_before = {sub: (d2 / REJECTED / sub / f"c{ext}").read_bytes() for sub, ext in FILES}
+        tag = {"r": ["include"], "e": ["exclude"], "k": [], "c": ["include", "exclude"]}
+        write_xml(tmp / "move.xml", [(f"{s}.jpg", w, h, shapes + [(t, "tag", None, 0) for t in tag[s]]) for s in tag])
+        assert import_cvat(tmp / "move.xml", d2, classes, overlay) == 3
+
+        def where_is(stem):
+            return [d for d in (*SPLITS, REJECTED) for sub, ext in FILES if (d2 / d / sub / f"{stem}{ext}").exists()]
+        # (b) include: rejected → manifest 의 split(train), 마스크는 XML 대로
+        assert where_is("r") == ["train"] * 3
+        assert (cv2.imread(str(d2 / "train" / "masks" / "r.png"), cv2.IMREAD_GRAYSCALE) == sem2).all()
+        assert (cv2.imread(str(d2 / "train" / "zones" / "r.png"), cv2.IMREAD_GRAYSCALE) == zones2).all()
+        assert (d2 / "overlays" / "pass" / "r.jpg").exists() and not (d2 / "overlays" / "fail" / "r.jpg").exists()
+        # (c) exclude: split → rejected
+        assert where_is("e") == [REJECTED] * 3
+        assert (cv2.imread(str(d2 / REJECTED / "masks" / "e.png"), cv2.IMREAD_GRAYSCALE) == sem2).all()
+        assert (d2 / "overlays" / "fail" / "e.jpg").exists() and not (d2 / "overlays" / "pass" / "e.jpg").exists()
+        # (d) 태그 없는 rejected 는 rejected 에 남고 도형만 반영
+        assert where_is("k") == [REJECTED] * 3
+        assert (cv2.imread(str(d2 / REJECTED / "masks" / "k.png"), cv2.IMREAD_GRAYSCALE) == sem2).all()
+        assert (d2 / "overlays" / "fail" / "k.jpg").exists() and not (d2 / "overlays" / "pass" / "k.jpg").exists()
+        # (e) include+exclude → 건너뜀, 파일 그대로, 기록 안 함
+        assert where_is("c") == [REJECTED] * 3
+        assert {sub: (d2 / REJECTED / sub / f"c{ext}").read_bytes() for sub, ext in FILES} == c_before
+        assert (d2 / "cvat_imported.txt").read_text().split() == ["e", "k", "r"]
+        moved_rows = (d2 / "cvat_moved.csv").read_text().splitlines()
+        assert moved_rows == ["stem,from,to", "r,rejected,train", "e,val,rejected"], moved_rows
+        # 다시 가져오면 이미 옮긴 자리에서 반영만 하고, cvat_moved.csv 에 더 쌓이지 않는다
+        assert import_cvat(tmp / "move.xml", d2, classes, overlay) == 3
+        assert where_is("r") == ["train"] * 3 and where_is("e") == [REJECTED] * 3
+        assert (d2 / "cvat_moved.csv").read_text().splitlines() == moved_rows
+        # include 인데 manifest 에 split 이 없으면 옮기지 않는다
+        (d2 / "manifest.csv").write_text("stem,split,ok\n")
+        write_xml(tmp / "k.xml", [("k.jpg", w, h, [("include", "tag", None, 0)])])
+        assert import_cvat(tmp / "k.xml", d2, classes, overlay) == 0 and where_is("k") == [REJECTED] * 3
 
     # 가져올 때 ignore 는 선 위에 덮는다 (원본 render 와 같은 우선순위), XML z_order 와 무관
     ign_sq = np.array([[100.0, 100], [200, 100], [200, 200], [100, 200]])
