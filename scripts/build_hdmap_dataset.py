@@ -846,9 +846,7 @@ def build_one(p, meta_xy, hd, a, lines_out=None):
 
     err = h_error_px(cam, p["homographyMatrix"], link_pts)
     if not np.isnan(err):
-        rec["h_err_px"] = round(err, 2)
-        if err > a.max_h_err:
-            reasons.append("h_mismatch")
+        rec["h_err_px"] = round(err, 2)  # 참고용. 탈락 사유가 아니다 (CVAT 에서 사람이 판단)
 
     if a.road_pred_dir is not None:
         iou = road_iou(mask, a.road_pred_dir / f"{stem}.png")
@@ -1064,7 +1062,7 @@ def selfcheck() -> None:
     assert {split_of(str(i)) for i in range(200)} == {"train", "val", "test"}
 
     # 8) build_one: 필터 사유
-    a = argparse.Namespace(max_range=100.0, max_h_err=5.0, min_road_frac=0.03,
+    a = argparse.Namespace(max_range=100.0, min_road_frac=0.03,
                            min_road_iou=0.5, road_pred_dir=None)
     ok, buf = cv2.imencode(".jpg", np.full((480, 720, 3), 90, np.uint8))
     frame = "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode()
@@ -1412,7 +1410,6 @@ def main() -> None:
     ap.add_argument("--overwrite", action="store_true", help="출력 폴더의 이전 산출물을 지우고 다시 만든다")
     ap.add_argument("--road-pred-dir", type=Path, help="<stem>.png road 예측 마스크 폴더 (있으면 IoU 필터 적용)")
     ap.add_argument("--max-range", type=float, default=300.0, help="카메라에서 이 거리(m) 밖은 그리지 않고 ignore")
-    ap.add_argument("--max-h-err", type=float, default=5.0, help="자세와 homography 의 허용 차이(px)")
     ap.add_argument("--min-road-frac", type=float, default=0.03, help="화면에서 도로 계열이 차지해야 하는 최소 비율")
     ap.add_argument("--min-road-iou", type=float, default=0.5, help="--road-pred-dir 사용 시 최소 IoU")
     a = ap.parse_args()
