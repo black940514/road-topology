@@ -129,8 +129,10 @@ def clip_polyline(uv, w, h):
     return [c for c in out if np.hypot(*np.diff(c, axis=0).T).sum() >= 1.0]
 
 
-def mask_shapes(semantic, zones, lines, classes):
-    """semantic/zone 래스터와 투영한 선 → [(label, "polygon"|"polyline", (n,2) 점, z_order)]."""
+def mask_shapes(semantic, zones, lines, classes, lane_no=None):
+    """semantic/zone 래스터와 투영한 선 → [(label, "polygon"|"polyline", (n,2) 점, z_order)].
+
+    lane_no (차로 번호 래스터)를 주면 같은 클래스 안에서도 차로 번호별로 polygon 을 따로 낸다 (lane3plus 의 3·4·5차로)."""
     h, w = semantic.shape
     line_ids = [c["id"] for c in classes["semantic"] if c["name"] in LINE_PX]
     under_line = np.isin(semantic, line_ids)
@@ -141,12 +143,14 @@ def mask_shapes(semantic, zones, lines, classes):
     for c in classes["semantic"]:
         if c["name"] == "background" or c["name"] in LINE_PX:
             continue
-        m = semantic == c["id"]
-        if c["name"] != "ignore" and m.any():
-            # 선이 덮은 자리까지 면을 넓힌다. 안 그러면 가져올 때(선 2~3 px) 굵은 선 자리가 배경 틈으로 남는다.
-            # ponytail: LINE_FILL_PX/2 보다 굵은 선(카메라 바로 앞)은 일부 틈이 남을 수 있다
-            m |= (cv2.dilate(m.astype(np.uint8), kernel) > 0) & under_line
-        shapes += [(c["name"], "polygon", q, z_order(c["name"], classes)) for q in raster_polygons(m)]
+        whole = semantic == c["id"]
+        split = lane_no is not None and c["name"].startswith(("approach_", "recede_"))
+        for m in [whole & (lane_no == n) for n in np.unique(lane_no[whole])] if split else [whole]:
+            if c["name"] != "ignore" and m.any():
+                # 선이 덮은 자리까지 면을 넓힌다. 안 그러면 가져올 때(선 2~3 px) 굵은 선 자리가 배경 틈으로 남는다.
+                # ponytail: LINE_FILL_PX/2 보다 굵은 선(카메라 바로 앞)은 일부 틈이 남을 수 있다
+                m |= (cv2.dilate(m.astype(np.uint8), kernel) > 0) & under_line
+            shapes += [(c["name"], "polygon", q, z_order(c["name"], classes)) for q in raster_polygons(m)]
     for cls, uv in lines:
         name = cls_name(classes, cls)
         for run in clip_polyline(np.asarray(uv, float), w, h):

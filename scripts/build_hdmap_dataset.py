@@ -387,6 +387,7 @@ ZONE_NAMES = {DETECTION_AREA: "detection_area", SIGNAL_WAIT: "signal_wait", MERG
 LANE_HALF_M = 1.75             # mapeye A2Road.LANE_HALF_WIDTH_M
 DETECT_LEFT_M = 1.75 + 1.5     # mapeye 는 close 3.0 m 로 틈을 메운다. 래스터 띠라 왼쪽 여유 1.5 m 로 대신한다
 DETECT_RIGHT_M = 1.75 + 3.5    # 차로 반폭 + 갓길 (mapeye 와 같음)
+DETECT_BUFFER_M = 2.0          # 도로 바깥으로 더 넓히는 여유 (양쪽). 그 뒤 화면에서 볼록 껍질 하나로 묶는다
 # detection_area 를 칠하는 본선 linkType. mapeye A2LinkRoiBuilder.java:349-355 와 같은 허용 목록이다.
 # 7~12(휴게소·졸음쉼터)와 결측·파싱 실패·목록 밖 코드(100, 300 등)는 칠하지 않는다.
 # 단 화면에 목록 링크가 하나도 안 그려지면(다른 코드 체계 구간: linkType 100~104, 300) 7~12 만 빼고 칠한다.
@@ -704,10 +705,11 @@ def merge_diverge_links(links, merge_nodes):
     return result
 
 
-def render(cam, hd, w, h, max_range, lines_out=None):
+def render(cam, hd, w, h, max_range, lines_out=None, lanes_out=None):
     """카메라 주변 HD맵을 (h,w) semantic 마스크와 zone 비트마스크로 그린다.
 
     lines_out 에 리스트를 주면 lane_marking/stop_line 의 화면 좌표 구간을 (클래스 id, (n,2)) 로 덧붙인다 (CVAT polyline 용).
+    lanes_out 에 리스트를 주면 차로 번호 래스터 (h,w) uint8 을 덧붙인다 (CVAT 에서 같은 클래스의 차로를 따로 내는 데 쓴다).
     마스크에 실제로 칠한 조각(draw_strip 의 keep)만, 최종 마스크에서 자기 클래스 자리(drawn_runs) 밖 구간과
     MIN_LINE_PX 보다 짧은 구간은 빼고 낸다.
 
@@ -733,11 +735,14 @@ def render(cam, hd, w, h, max_range, lines_out=None):
             if key:
                 lines_by_link[key].extend(densify(p) for p in ft["parts"])
 
-    mask = np.zeros((h, w), np.uint8)
+    mask, lane_no = np.zeros((h, w), np.uint8), np.zeros((h, w), np.uint8)
+    if lanes_out is not None:
+        lanes_out.append(lane_no)
     for ft in links:  # 방향 × 차로 띠
         half, cls = road_half_width(ft, lines_by_link), road_class(ft, cam, max_range)
         for part in ft["parts"]:
             draw_strip(mask, cam, part, half, cls, max_range, min_px=0)
+            draw_strip(lane_no, cam, part, half, ft.get("lane_no") or 0, max_range, min_px=0)
     for ft in marks:  # crosswalk
         for part in ft["parts"]:
             draw_polygon(mask, cam, part, CROSSWALK, max_range)
@@ -761,18 +766,24 @@ def render(cam, hd, w, h, max_range, lines_out=None):
 
     zones = np.zeros((h, w), np.uint8)
 
-    def paint(bit, lines, left, right=None):
+    def paint(bit, lines, left, right=None, convex=None):
+        """띠를 칠한다. convex="whole" 이면 전체를 볼록 껍질 하나로, "each" 면 떨어진 덩어리마다 하나씩 채운다."""
         layer = np.zeros((h, w), np.uint8)
         for line in lines:
             draw_strip(layer, cam, line, left, 1, max_range, min_px=0, right_w=right)
+        blobs = cv2.findContours(layer, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0] if convex else ()
+        for pts in [np.concatenate(blobs)] if convex == "whole" and blobs else blobs:
+            cv2.fillConvexPoly(layer, cv2.convexHull(pts), 1)
         zones[layer > 0] |= bit
         return layer.any()
 
     main = [p for ft in links if ft.get("link_type") in MAINLINE_LINK_TYPES for p in ft["parts"]]
-    if not paint(DETECTION_AREA, main, DETECT_LEFT_M, DETECT_RIGHT_M):  # 화면에 목록 링크 없음 → 이전 규칙
+    det_l, det_r = DETECT_LEFT_M + DETECT_BUFFER_M, DETECT_RIGHT_M + DETECT_BUFFER_M
+    # detection_area 는 볼록한 영역 하나: 방향이 갈린 도로·곡선 안쪽·중앙분리대도 함께 덮인다
+    if not paint(DETECTION_AREA, main, det_l, det_r, convex="whole"):  # 화면에 목록 링크 없음 → 이전 규칙
         other = [p for ft in links if ft.get("link_type") not in REST_LINK_TYPES for p in ft["parts"]]
-        paint(DETECTION_AREA, other, DETECT_LEFT_M, DETECT_RIGHT_M)
-    paint(SIGNAL_WAIT, signal_wait_lines(links), LANE_HALF_M)
+        paint(DETECTION_AREA, other, det_l, det_r, convex="whole")
+    paint(SIGNAL_WAIT, signal_wait_lines(links), LANE_HALF_M, convex="each")
     visible = {ft["id"] for ft in links}  # 검색 상자와 자기 굴 필터를 통과한 링크
     for bit in (MERGE, DIVERGE):
         paint(bit, [p for fid, parts in hd.get("md", {}).get(bit, ()) if fid in visible for p in parts], LANE_HALF_M)
@@ -799,10 +810,10 @@ def road_iou(mask, pred_path):
     return float((gt & pred).sum() / union) if union else float("nan")
 
 
-def build_one(p, meta_xy, hd, a, lines_out=None):
+def build_one(p, meta_xy, hd, a, lines_out=None, lanes_out=None):
     """preset 한 행을 처리한다. 반환: (manifest 행, 프레임 원본 바이트, 영상, semantic 마스크, zone 마스크).
 
-    lines_out: render 에 넘긴다 (CVAT polyline 용 선의 화면 좌표).
+    lines_out, lanes_out: render 에 넘긴다 (CVAT polyline 용 선의 화면 좌표, 차로 번호 래스터).
     """
     stem = re.sub(r"[^A-Za-z0-9._()-]", "_", f"{p['cctvId']}__{p['presetId'] or p['id']}")
     rec = dict.fromkeys(MANIFEST_COLS, "")
@@ -833,7 +844,7 @@ def build_one(p, meta_xy, hd, a, lines_out=None):
         roll=p["cameraRotationRoll"] or 0, x=p["calibX"], y=p["calibY"], z=p["calibZ"],
         w=p["imageWidth"] or w, h=p["imageHeight"] or h,
     )
-    mask, zones, link_pts, n_feats = render(cam, hd, w, h, a.max_range, lines_out)
+    mask, zones, link_pts, n_feats = render(cam, hd, w, h, a.max_range, lines_out, lanes_out)
     rec["n_feats"] = n_feats
     rec["road_frac"] = round(float(np.isin(mask, ROAD_CLASSES).mean()), 4)
     rec["lane_px"] = int((mask == LANE_MARKING).sum())
@@ -913,7 +924,7 @@ def write_bytes(path, data):
     path.write_bytes(data)
 
 
-def save_one(out, rec, region, raw, img, mask, zones, lines, info, cvat):
+def save_one(out, rec, region, raw, img, mask, zones, lines, info, cvat, lane_no=None):
     """preset 한 장의 산출물을 쓴다. 통과분은 <split>/ 와 cvat/<region>/, 투영은 됐지만 탈락한 것은
     rejected/ 와 cvat/<region>_fail/ (CVAT 에서 include 태그를 붙여야 학습셋에 들어간다). mask 가 없으면 안 쓴다.
     cvat: 패키지 이름 → (images.zip, [(name, w, h, shapes)]). 다 쓴 뒤 write_cvat 으로 닫는다."""
@@ -932,7 +943,7 @@ def save_one(out, rec, region, raw, img, mask, zones, lines, info, cvat):
         cvat[pkg] = (zipfile.ZipFile(out / "cvat" / pkg / "images.zip", "w"), [])
     name = f"{rec['stem']}.jpg"
     cvat[pkg][0].writestr(name, frame)  # jpg 는 이미 압축돼 있어 ZIP_STORED
-    cvat[pkg][1].append((name, mask.shape[1], mask.shape[0], hdmap_cvat.mask_shapes(mask, zones, lines, info)))
+    cvat[pkg][1].append((name, mask.shape[1], mask.shape[0], hdmap_cvat.mask_shapes(mask, zones, lines, info, lane_no)))
 
 
 def write_cvat(out, cvat):
@@ -1134,14 +1145,30 @@ def selfcheck() -> None:
     dmask, _, _, _ = render(cam, mkhd([link("A", toward, 1), link("R", away, 2)]), 720, 480, 300)
     assert dmask[at(1001.8, 2060)] == APPROACH[0] and dmask[at(998.2, 2060)] == RECEDE[1]
 
-    # 11) detection_area: 진행방향 왼쪽 3.25 m, 오른쪽 5.25 m. linkType 7~12 는 빠진다
+    # 11) detection_area: 진행방향 왼쪽 3.25 m, 오른쪽 5.25 m 에 여유 2 m 씩. linkType 7~12 는 빠진다
     det = render(cam, mkhd([link("M", [[1000, 2010, 0], [1000, 2200, 0]], 1),
                             link("REST", [[1030, 2010, 0], [1030, 2200, 0]], 1, link_type="8")]), 720, 480, 300)[1]
     bit = det & DETECTION_AREA
-    assert bit[at(1000 - 3.0, 2060)] and not bit[at(1000 - 3.6, 2060)]  # 북행 링크의 왼쪽 = 서쪽
-    assert bit[at(1000 + 5.0, 2060)] and not bit[at(1000 + 5.6, 2060)]
+    assert bit[at(1000 - 5.0, 2060)] and not bit[at(1000 - 5.6, 2060)]  # 북행 링크의 왼쪽 = 서쪽
+    assert bit[at(1000 + 7.0, 2060)] and not bit[at(1000 + 7.6, 2060)]
     assert not bit[at(1030, 2120)] and not bit[at(1030, 2150)]  # 휴게소 링크
     assert set(np.unique(det).tolist()) <= {0, DETECTION_AREA}
+    # 11b) 떨어진 두 본선 → 볼록한 영역 하나 (사이도 덮는다)
+    two = render(cam, mkhd([link("M", [[1000, 2010, 0], [1000, 2200, 0]], 1),
+                            link("N", [[1030, 2010, 0], [1030, 2200, 0]], 1)]), 720, 480, 300)[1] & DETECTION_AREA
+    assert two[at(1015, 2100)] and cv2.connectedComponents(two)[0] == 2
+    hull = cv2.convexHull(cv2.findNonZero(two))
+    assert abs(cv2.contourArea(hull) - int(two.sum())) < 0.02 * two.sum() + 50
+
+    # 11c) CVAT: 같은 클래스(lane3plus)라도 차로 번호가 다르면 polygon 을 따로 낸다
+    lanes_o = []
+    fs34 = [link("L3", [[1000, 2010, 0], [1000, 2200, 0]], 3), link("L4", [[1003.5, 2010, 0], [1003.5, 2200, 0]], 4)]
+    m34, z34 = render(cam, mkhd(fs34), 720, 480, 300, lanes_out=lanes_o)[:2]
+    assert set(np.unique(lanes_o[0]).tolist()) == {0, 3, 4}
+
+    def n3plus(lane_no):
+        return sum(lb.endswith("lane3plus") for lb, *_ in hdmap_cvat.mask_shapes(m34, z34, [], classes_info(), lane_no))
+    assert (n3plus(None), n3plus(lanes_o[0])) == (1, 2)
 
     # 12) signal_wait: 교차로(linkType 1) 앞 접근 링크의 교차로 쪽 50 m 만
     sw = render(cam, mkhd([link("P", [[1000, 2030, 0], [1000, 2110, 0]], 1, nodes=("a", "b")),  # 80 m
@@ -1456,11 +1483,12 @@ def main() -> None:
         writer.writeheader()
         for i, (region, meta_xy, p) in enumerate(jobs, 1):
             lines = []
-            rec, raw, img, mask, zones = build_one(p, meta_xy, hd, a, lines)
+            lanes = []
+            rec, raw, img, mask, zones = build_one(p, meta_xy, hd, a, lines, lanes)
             rec["region"] = region
             writer.writerow(rec)
             reasons[rec["reason"] or "ok"] += 1
-            save_one(a.out, rec, region, raw, img, mask, zones, lines, info, cvat)
+            save_one(a.out, rec, region, raw, img, mask, zones, lines, info, cvat, lanes[0] if lanes else None)
             if i % 50 == 0:
                 print(f"  {i}/{len(jobs)}")
 

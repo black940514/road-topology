@@ -183,12 +183,12 @@ data/hdmap_proj_v1/
 
 | 비트값 | 이름 | 규칙 |
 |---|---|---|
-| 1 | detection_area | 본선 링크(linkType 1~6, 13, 14, 99. mapeye `isMainline` 목록. 화면에 목록 링크가 하나도 없는 다른 코드 체계 구간(linkType 100~104, 300)에서는 휴게소·졸음쉼터 7~12 만 빼고 모두)를 진행방향 왼쪽 3.25m, 오른쪽 5.25m(차로 반폭 1.75 + 갓길 3.5)로 넓힌 영역 |
-| 2 | signal_wait | 교차로 안 링크(`linkType` 1)의 시작 노드에서 거슬러 50m 구간 |
+| 1 | detection_area | 본선 링크(linkType 1~6, 13, 14, 99. mapeye `isMainline` 목록. 화면에 목록 링크가 하나도 없는 다른 코드 체계 구간(linkType 100~104, 300)에서는 휴게소·졸음쉼터 7~12 만 빼고 모두)를 진행방향 왼쪽 3.25m, 오른쪽 5.25m(차로 반폭 1.75 + 갓길 3.5)에 여유 2m씩을 더해 넓힌 뒤, 화면에서 볼록 껍질 하나로 묶은 영역 |
+| 2 | signal_wait | 교차로 안 링크(`linkType` 1)의 시작 노드에서 거슬러 50m 구간. 떨어진 덩어리마다 볼록 껍질로 채운다 |
 | 4 | merge | 합류/분기 노드(`A1` `nodeType` 7)로 들어오는 링크가 2개 이상일 때 가장 오른쪽 링크와 이전 링크(2 hop, 120m 이하) |
 | 8 | diverge | 같은 노드에서 나가는 링크가 2개 이상일 때 가장 오른쪽 링크와 다음 링크 |
 
-mapeye의 DETECT_ZONE, SIGNAL_WAIT, MERGE_DIVERGE 생성 규칙을 따랐다. 다른 점: shapely가 없어 버퍼·close 연산 대신 띠 래스터화로 근사했고(detection_area 왼쪽 여유 1.5m가 mapeye의 close 3.0m를 대신한다), mapeye는 합류와 분기를 한 타입으로 저장하지만 여기서는 나눴다.
+mapeye의 DETECT_ZONE, SIGNAL_WAIT, MERGE_DIVERGE 생성 규칙을 따랐다. 다른 점: shapely가 없어 버퍼·close 연산 대신 띠 래스터화로 근사했고(detection_area 왼쪽 여유 1.5m가 mapeye의 close 3.0m를 대신한다), mapeye는 합류와 분기를 한 타입으로 저장하지만 여기서는 나눴다. detection_area와 signal_wait는 사용자 요청으로 볼록하게 만든다(분리된 상·하행 사이, 곡선 안쪽도 detection_area에 들어간다). CVAT로 내보낼 때 차로 면은 클래스가 같아도 차로 번호별로 polygon을 따로 낸다(lane3plus의 3·4·5차로). 학습용 마스크의 클래스는 그대로다.
 
 ### CVAT
 
@@ -206,7 +206,7 @@ mapeye의 DETECT_ZONE, SIGNAL_WAIT, MERGE_DIVERGE 생성 규칙을 따랐다. �
 - 사용자 결정으로 자동 탈락은 라벨을 만들 수 없거나 비어 있는 경우만 남겼다: 미캘리브, 화각 이상, 차선 없음, 도로 3% 미만. 카메라 위치 거리(`cam_dist_m`)와 homography 차이(`h_err_px`)는 manifest에 참고 값으로만 남기고, 포함 여부는 CVAT에서 사람이 정한다.
 - 처리 4,166건 중 4,099건 통과 (train 3,272 / val 432 / test 395). 탈락 67건: 미캘리브 43, 차선 없음 17, 도로·차선 없음 4, 도로 없음 2, 화각 이상 1. 그중 라벨이 만들어진 23건은 `rejected/`와 `cvat/<본부>_fail/`에 있다.
 - semantic 보유 장수: approach_lane1/2/3plus 947 / 940 / 375, recede_lane1/2/3plus 3,947 / 3,944 / 692, road_unknown 97, lane_marking 4,099, stop_line 4, crosswalk 5. 픽셀 비율은 recede 합 25.8%, approach 합 2.7%, lane_marking 1.43%, ignore 3.91%다.
-- zone 보유 장수: detection_area 4,099 (픽셀 47.6%), signal_wait 2, merge 147, diverge 158.
+- zone 보유 장수: detection_area 4,099 (픽셀 57.3%, 볼록 영역 적용 뒤), signal_wait 2, merge 147, diverge 158.
 - CVAT: 통과 9개 패키지 4,099장, 탈락 7개 패키지 23장, polygon 22,935개, polyline 14,710개, 372MB.
 
 알려진 한계:
