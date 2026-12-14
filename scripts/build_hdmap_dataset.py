@@ -303,19 +303,19 @@ def drawn_runs(uv, keep, mask, drawn_as=None, step=0.5, bridge_px=3.0):
         for g0, g1 in zip(idx[:-1], idx[1:]):  # 유효 점 사이의 짧은 끊김을 메운다
             if 1 < g1 - g0 and (g1 - g0 - 1) * step < bridge_px and soft[g0:g1].all():
                 good[g0:g1] = True
-        start = None
+        run = None
         for j in range(len(pts) + 1):
             if j < len(pts) and good[j]:
-                if start is None:
-                    start, run = j, [pts[j]]
+                if run is None:
+                    run = [pts[j]]
                 elif vert[j]:
                     run.append(pts[j])
-            elif start is not None:  # 유효 → 무효: 마지막 유효 점에서 자른다
+            elif run is not None:  # 유효 → 무효: 마지막 유효 점에서 자른다
                 if np.hypot(*(pts[j - 1] - run[-1])) >= 1.0:
                     run.append(pts[j - 1])
                 if len(run) >= 2:
                     runs.append(np.array(run))
-                start = None
+                run = None
     return runs
 
 
@@ -548,11 +548,6 @@ def road_half_width(link, lines_by_link):
     return float(np.clip(np.median(d), 1.2, 3.0))
 
 
-def link_line(ft):
-    """링크의 파트들을 이어 붙인 (n,3) 중심선. 꼭짓점 순서 = 주행 방향."""
-    return np.concatenate(ft["parts"])
-
-
 def line_len(xyz):
     return float(np.hypot(*np.diff(xyz[:, :2], axis=0).T).sum())
 
@@ -599,7 +594,7 @@ def road_class(ft, cam, max_range, near=1.0):
     lane = ft.get("lane_no")
     if lane is None or not 1 <= lane < MAX_LANE_NO:
         return ROAD_UNKNOWN
-    pts = densify(link_line(ft))
+    pts = densify(np.concatenate(ft["parts"]))  # 파트를 이어 붙인 중심선. 꼭짓점 순서 = 주행 방향
     depth = -cam.to_cam(pts)[:, 2]
     d = depth[(depth >= near) & (np.hypot(pts[:, 0] - cam.x, pts[:, 1] - cam.y) <= max_range)]
     if len(d) < 2 or d[-1] == d[0]:
@@ -713,7 +708,8 @@ def render(cam, hd, w, h, max_range, lines_out=None):
     """카메라 주변 HD맵을 (h,w) semantic 마스크와 zone 비트마스크로 그린다.
 
     lines_out 에 리스트를 주면 lane_marking/stop_line 의 화면 좌표 구간을 (클래스 id, (n,2)) 로 덧붙인다 (CVAT polyline 용).
-    마스크에 실제로 칠한 조각(draw_strip 의 keep)만, 최종 IGNORE 픽셀 위 구간은 빼고 낸다.
+    마스크에 실제로 칠한 조각(draw_strip 의 keep)만, 최종 마스크에서 자기 클래스 자리(drawn_runs) 밖 구간과
+    MIN_LINE_PX 보다 짧은 구간은 빼고 낸다.
 
     반환: (semantic 마스크, zone 비트마스크, max_range 안의 링크 점 (n,3), 선택된 피처 수)
     """
@@ -746,8 +742,7 @@ def render(cam, hd, w, h, max_range, lines_out=None):
         for part in ft["parts"]:
             draw_polygon(mask, cam, part, CROSSWALK, max_range)
     drawn = []  # (클래스, 중심선 화면 좌표, 칠한 조각)
-    line_order = (LANE_MARKING, STOP_LINE)  # 뒤에 그린 것이 덮는다 (CVAT z_order 도 같은 순서)
-    for cls in line_order:
+    for cls in (LANE_MARKING, STOP_LINE):  # 뒤에 그린 것이 덮는다 (CVAT z_order 도 같은 순서)
         for ft in lines:
             if B2_KIND_CLASS.get(ft["kind"]) == cls:
                 for part in ft["parts"]:
@@ -760,7 +755,7 @@ def render(cam, hd, w, h, max_range, lines_out=None):
     if len(link_pts):
         far_ignore(mask, cam, float(np.median(link_pts[:, 2])), max_range)
     for cls, uv, keep in drawn:  # far_ignore 뒤라야 IGNORE 구간을 뺄 수 있다
-        # 자기 클래스로 칠한 구간만 낸다: 차선은 정지선이 덮은 자리에서 끊긴다
+        # 자기 클래스로 칠한 자리(3×3 팽창까지 허용, 다른 선 클래스·IGNORE 는 제외)만 낸다: 차선은 정지선이 덮은 자리에서 끊긴다
         # (가져올 때 정지선 폭이 원본보다 좁아도 차선이 그 자리에 드러나지 않게)
         lines_out.extend((cls, run) for run in drawn_runs(uv, keep, mask, (cls,)) if line_len(run) >= MIN_LINE_PX)
 
