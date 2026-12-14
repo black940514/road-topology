@@ -252,51 +252,70 @@ def draw_polygon(mask, cam, xyz, value, max_range, near=1.0):
     cv2.fillPoly(mask, [np.round(px).astype(np.int32)], int(value))
 
 
-def drawn_runs(uv, keep, mask, drawn_as=None, step=0.5):
+def drawn_runs(uv, keep, mask, drawn_as=None, step=0.5, bridge_px=3.0):
     """중심선 화면 좌표 uv (n,2) 에서 polyline 으로 낼 연속 구간 목록.
 
     draw_strip 이 칠한 조각(keep)만 화면 사각형으로 자른 뒤, step(px) 간격 점마다 마스크를 보고
-    IGNORE 가 아니고 (drawn_as 를 주면) 그 클래스 중 하나로 칠해진 점만 남긴다. 경계에서 선을 자르므로
-    가운데만 무효인 선분은 둘로 나뉘고, 한쪽 끝만 무효면 유효한 쪽이 남는다.
+    IGNORE 가 아니고 (drawn_as 를 주면) 그 클래스 마스크를 3×3 팽창한 자리이며 다른 선 클래스가 아닌 점만 남긴다.
+    경계에서 선을 자르므로 가운데만 무효인 선분은 둘로 나뉘고, 한쪽 끝만 무효면 유효한 쪽이 남는다.
+    bridge_px 미만으로 끊긴 구간은 그 안에 IGNORE·다른 선 클래스가 없으면 이어 붙인다 (원거리 1 px 선의 반올림 끊김).
     구간 점 = 원래 꼭짓점 + 화면 경계 교점 + 유효 구간 경계 점 (경계 점이 앞 점과 1 px 미만이면 생략).
     """
     h, w = mask.shape
-    ok = mask != IGNORE
-    if drawn_as is not None:
-        ok &= np.isin(mask, drawn_as)
-    runs, cur = [], []
+    hard = mask == IGNORE  # 이어 붙이지도 않는 자리
+    if drawn_as is None:
+        good_px = ~hard
+    else:
+        hard = hard | np.isin(mask, [c for c in (LANE_MARKING, STOP_LINE) if c not in drawn_as])
+        own = cv2.dilate(np.isin(mask, drawn_as).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        good_px = own & ~hard
 
-    def close():
-        if len(cur) >= 2:
-            runs.append(np.array(cur))
-        cur.clear()
-
+    chunks, cur = [], None  # 화면 안에서 끊김 없이 이어진 표본 점들: [점 목록, 꼭짓점 여부 목록]
     with np.errstate(invalid="ignore"):
         fin = np.isfinite(uv).all(axis=1) & (np.abs(uv) < 1e5).all(axis=1)
     for i in range(len(uv) - 1):
         a, b = uv[i], uv[i + 1]
         s = hdmap_cvat._clip_seg(a, b, w - 1, h - 1) if keep[i] and fin[i] and fin[i + 1] else None
+        if s is None or not np.array_equal(s[0], a):  # 그리지 않은 조각 또는 화면 밖에서 들어옴
+            cur = None
         if s is None:
-            close()
             continue
         p, q = s
-        if not np.array_equal(p, a):  # 화면 밖에서 들어옴
-            close()
         n = max(1, int(np.ceil(np.hypot(*(q - p)) / step)))
         pts = p + (q - p) * np.linspace(0, 1, n + 1)[:, None]
-        r = np.round(pts).astype(np.int64)
-        good = ok[r[:, 1], r[:, 0]]
-        for j in range(n + 1):
-            if good[j]:
-                if not cur or j == n:  # 구간 시작 또는 선분 끝 꼭짓점
-                    cur.append(pts[j])
-            elif cur:  # 유효 → 무효: 마지막 유효 점에서 자른다
-                if j and np.hypot(*(pts[j - 1] - cur[-1])) >= 1.0:
-                    cur.append(pts[j - 1])
-                close()
+        vert = np.zeros(n + 1, bool)
+        vert[[0, -1]] = True
+        if cur is None:
+            cur = [[pts], [vert]]
+            chunks.append(cur)
+        else:  # 앞 선분 끝점과 같은 점은 한 번만
+            cur[0].append(pts[1:])
+            cur[1].append(vert[1:])
         if not np.array_equal(q, b):  # 화면 밖으로 나감
-            close()
-    close()
+            cur = None
+
+    runs = []
+    for pts_l, vert_l in chunks:
+        pts, vert = np.concatenate(pts_l), np.concatenate(vert_l)
+        r = np.round(pts).astype(np.int64)
+        good, soft = good_px[r[:, 1], r[:, 0]], ~hard[r[:, 1], r[:, 0]]
+        idx = np.flatnonzero(good)
+        for g0, g1 in zip(idx[:-1], idx[1:]):  # 유효 점 사이의 짧은 끊김을 메운다
+            if 1 < g1 - g0 and (g1 - g0 - 1) * step < bridge_px and soft[g0:g1].all():
+                good[g0:g1] = True
+        start = None
+        for j in range(len(pts) + 1):
+            if j < len(pts) and good[j]:
+                if start is None:
+                    start, run = j, [pts[j]]
+                elif vert[j]:
+                    run.append(pts[j])
+            elif start is not None:  # 유효 → 무효: 마지막 유효 점에서 자른다
+                if np.hypot(*(pts[j - 1] - run[-1])) >= 1.0:
+                    run.append(pts[j - 1])
+                if len(run) >= 2:
+                    runs.append(np.array(run))
+                start = None
     return runs
 
 
@@ -370,7 +389,10 @@ DETECT_LEFT_M = 1.75 + 1.5     # mapeye 는 close 3.0 m 로 틈을 메운다. �
 DETECT_RIGHT_M = 1.75 + 3.5    # 차로 반폭 + 갓길 (mapeye 와 같음)
 # detection_area 를 칠하는 본선 linkType. mapeye A2LinkRoiBuilder.java:349-355 와 같은 허용 목록이다.
 # 7~12(휴게소·졸음쉼터)와 결측·파싱 실패·목록 밖 코드(100, 300 등)는 칠하지 않는다.
+# 단 화면에 목록 링크가 하나도 안 그려지면(다른 코드 체계 구간: linkType 100~104, 300) 7~12 만 빼고 칠한다.
 MAINLINE_LINK_TYPES = {str(i) for i in (1, 2, 3, 4, 5, 6, 13, 14, 99)}
+REST_LINK_TYPES = {str(i) for i in range(7, 13)}
+MIN_LINE_PX = 5.0  # CVAT polyline 으로 내는 최소 길이 (px)
 INTERSECTION_LINK_TYPE = "1"
 SIGNAL_BACK_M = 50.0           # mapeye SignalWaitRoiGenerator.MAX_BACK_M
 CHAIN_MAX_HOPS, CHAIN_MAX_M = 2, 120.0  # mapeye MergeDivergeLaneService
@@ -740,7 +762,7 @@ def render(cam, hd, w, h, max_range, lines_out=None):
     for cls, uv, keep in drawn:  # far_ignore 뒤라야 IGNORE 구간을 뺄 수 있다
         # 자기 클래스로 칠한 구간만 낸다: 차선은 정지선이 덮은 자리에서 끊긴다
         # (가져올 때 정지선 폭이 원본보다 좁아도 차선이 그 자리에 드러나지 않게)
-        lines_out.extend((cls, run) for run in drawn_runs(uv, keep, mask, (cls,)))
+        lines_out.extend((cls, run) for run in drawn_runs(uv, keep, mask, (cls,)) if line_len(run) >= MIN_LINE_PX)
 
     zones = np.zeros((h, w), np.uint8)
 
@@ -749,9 +771,12 @@ def render(cam, hd, w, h, max_range, lines_out=None):
         for line in lines:
             draw_strip(layer, cam, line, left, 1, max_range, min_px=0, right_w=right)
         zones[layer > 0] |= bit
+        return layer.any()
 
     main = [p for ft in links if ft.get("link_type") in MAINLINE_LINK_TYPES for p in ft["parts"]]
-    paint(DETECTION_AREA, main, DETECT_LEFT_M, DETECT_RIGHT_M)
+    if not paint(DETECTION_AREA, main, DETECT_LEFT_M, DETECT_RIGHT_M):  # 화면에 목록 링크 없음 → 이전 규칙
+        other = [p for ft in links if ft.get("link_type") not in REST_LINK_TYPES for p in ft["parts"]]
+        paint(DETECTION_AREA, other, DETECT_LEFT_M, DETECT_RIGHT_M)
     paint(SIGNAL_WAIT, signal_wait_lines(links), LANE_HALF_M)
     visible = {ft["id"] for ft in links}  # 검색 상자와 자기 굴 필터를 통과한 링크
     for bit in (MERGE, DIVERGE):
@@ -1154,14 +1179,26 @@ def selfcheck() -> None:
     assert (by_id["LB"]["lane_no"], by_id["LB"]["link_type"]) == (None, "1")
     assert code_str("1.5") != "1" and code_str(None) == "" and code_str(" 13 ") == "13"  # 정수와 같은 값만 코드로
 
-    # 16) detection_area 본선: linkType {1..6,13,14,99} 만 칠한다 (mapeye A2LinkRoiBuilder)
-    def det_of(code):
-        return render(cam, mkhd([link("X", [[1000, 2010, 0], [1000, 2200, 0]], 1, link_type=code)]),
-                      720, 480, 300)[1] & DETECTION_AREA
+    # 16) detection_area 본선: 화면에 목록 링크(linkType {1..6,13,14,99}, mapeye A2LinkRoiBuilder)가 있으면 그것만 칠한다
+    def det_of(code, with_main=True):
+        fs = [link("X", [[1000, 2010, 0], [1000, 2200, 0]], 1, link_type=code)]
+        if with_main:
+            fs.append(link("M", [[1030, 2010, 0], [1030, 2200, 0]], 1))
+        d = render(cam, mkhd(fs), 720, 480, 300)[1] & DETECTION_AREA
+        assert not with_main or d[at(1030, 2120)]
+        return d
     for v in (*range(7, 13), 100, 300, None, "1.5", "abc"):
-        assert not det_of(code_str(v)).any(), v
+        assert not det_of(code_str(v))[at(1000, 2060)], v  # (b) 목록 링크와 함께면 300 등은 칠하지 않는다
     for v in (1, 2, 3, 4, 5, 6, 13, 14, 99, "1.0"):
         assert det_of(code_str(v))[at(1000, 2060)], v
+    # 16b) 화면에 목록 링크가 없으면(다른 코드 체계 구간) 이전 규칙: 7~12 만 빼고 칠한다
+    for v in (100, 104, 300, None, "abc"):
+        assert det_of(code_str(v), with_main=False)[at(1000, 2060)], v  # (a) 300 만 있는 장면
+    for v in range(7, 13):
+        assert not det_of(code_str(v), with_main=False).any(), v  # (c) 되돌아가도 휴게소는 빠진다
+    fb = render(cam, mkhd([link("O", [[1000, 2010, 0], [1000, 2200, 0]], 1, link_type="300"),
+                           link("REST", [[1030, 2010, 0], [1030, 2200, 0]], 1, link_type="8")]), 720, 480, 300)[1]
+    assert fb[at(1000, 2060)] & DETECTION_AREA and not fb[at(1030, 2120)] & DETECTION_AREA
 
     # 17) merge 는 전체 그래프에서 정한다: 검색 상자(max_range+100 = 160 m) 밖 노드에 붙은 화면 안 램프도 칠한다
     far_node = [
@@ -1291,6 +1328,19 @@ def selfcheck() -> None:
     assert any(((np.abs(p[:, 0] - su) < 3) & (np.abs(p[:, 1] - sv) <= 1)).any()
                or (p[:, 0].min() < su < p[:, 0].max() and np.abs(p[:, 1] - sv).max() <= 2)
                for p in by["stop_line"]), by["stop_line"]  # (c) 정지선은 교차점을 지난다
+
+    # 19c) 원거리 1 px 폭 사선 차선: 반올림 끊김을 메워 polyline 1개, 5 px 미만 조각 없음
+    thin = np.zeros((480, 720), np.uint8)
+    cv2.line(thin, (20, 450), (700, 40), LANE_MARKING, 1)
+    diag = np.array([[20.0, 450.6], [360, 245.6], [700, 40.6]])  # 중심선이 래스터와 0.6 px 어긋난다
+    runs = drawn_runs(diag, np.array([True, True]), thin, (LANE_MARKING,))
+    assert len(runs) == 1 and line_len(runs[0]) > 780, [line_len(r) for r in runs]
+    thin[:, 300:304] = IGNORE  # ignore 는 메우지 않는다
+    assert len(drawn_runs(diag, np.array([True, True]), thin, (LANE_MARKING,))) == 2
+    thin[:, 300:304] = 0
+    thin[:, 500:502] = STOP_LINE  # 2 px 정지선도 메우지 않는다 (19b 와 같은 규칙)
+    assert len(drawn_runs(diag, np.array([True, True]), thin, (LANE_MARKING,))) == 2
+    assert all(line_len(r) >= MIN_LINE_PX for _, r in lines) and all(line_len(r) >= MIN_LINE_PX for _, r in cl)
 
     # 20) --overwrite 는 cvat_imported.txt(검수 반영 기록)도 지운다
     with tempfile.TemporaryDirectory() as tmp:
